@@ -1,7 +1,6 @@
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
-  X,
   Copy,
   Check,
   Cpu,
@@ -13,6 +12,7 @@ import {
   Zap,
   Terminal,
 } from 'lucide-react';
+import { ModalSheet } from './ModalSheet';
 
 interface AgentMcpModalProps {
   isOpen: boolean;
@@ -43,7 +43,7 @@ interface McpExtractTestState {
 }
 
 type ModalTab = 'mcp' | 'api' | 'test';
-type ApiPreset = '1080p' | '720p' | '480p' | '360p' | 'mp3_320k' | 'mp3_128k' | 'm4a_256k';
+type ApiPreset = '1080p' | '720p' | '480p' | '360p' | 'mp3_320k' | 'mp3_192k' | 'mp3_128k';
 
 export function AgentMcpModal({ isOpen, onClose }: AgentMcpModalProps) {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -52,14 +52,6 @@ export function AgentMcpModal({ isOpen, onClose }: AgentMcpModalProps) {
   const [testState, setTestState] = useState<McpTestState>({ running: false });
   const [testMediaUrl, setTestMediaUrl] = useState('https://www.w3schools.com/html/mov_bbb.mp4');
   const [extractTestState, setExtractTestState] = useState<McpExtractTestState>({ running: false });
-
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && isOpen) onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen, onClose]);
 
   const origin =
     typeof window !== 'undefined'
@@ -223,58 +215,50 @@ export function AgentMcpModal({ isOpen, onClose }: AgentMcpModalProps) {
   };
 
   return (
-    <AnimatePresence>
-      {isOpen && (
-        <motion.div
-          key="mcp-modal-backdrop"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: 0.16 }}
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center sm:p-4 bg-black/75 backdrop-blur-md"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="mcp-modal-title"
-          onClick={onClose}
-        >
-          <motion.div
-            key="mcp-modal-panel"
-            initial={{ opacity: 0, scale: 0.96, y: 12 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.97, y: 10 }}
-            transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-            className="w-full max-w-xl max-h-[88dvh] overflow-y-auto wk-sheet rounded-t-[36px] sm:rounded-[32px] shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            {/* Mobile Sheet Handle */}
-            <div className="sm:hidden pt-3 pb-1 flex justify-center">
-              <div className="w-10 h-1 rounded-full bg-rose-300/35" />
-            </div>
-
-            {/* Header */}
-            <div className="px-5 sm:px-6 py-4 border-b border-rose-300/15 flex items-center justify-between gap-4 bg-[#0D060C]/85 sticky top-0 z-10 backdrop-blur-md">
-              <div className="flex items-center gap-3">
-                <Cpu className="w-5 h-5 text-rose-400 shrink-0" />
-                <div>
-                  <h2 id="mcp-modal-title" className="font-display font-semibold text-base text-white">
-                    AI-First MCP &amp; API
-                  </h2>
-                  <p className="text-[11px] text-rose-100/65">
-                    Zero API keys · Streamable HTTP MCP v1.4.0 for autonomous agents
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={onClose}
-                aria-label="Close MCP modal"
-                className="w-9 h-9 rounded-full flex items-center justify-center text-rose-100/65 hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="p-5 sm:p-6 space-y-5">
+    <ModalSheet
+      isOpen={isOpen}
+      onClose={onClose}
+      maxWidth="xl"
+      title="AI-First MCP & API"
+      subtitle="Zero API keys · Streamable HTTP MCP v1.4.0 for autonomous agents"
+      icon={<Cpu className="w-4 h-4 text-rose-400" />}
+      closeLabel="Close MCP modal"
+      footer={
+        <div className="px-5 sm:px-6 py-3.5 pb-safe flex flex-wrap items-center justify-between gap-2 text-[11px] text-rose-100/60">
+          <span>Machine specs:</span>
+          <div className="flex items-center gap-4 font-mono">
+            <a
+              href="/openapi.json"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="hover:text-white inline-flex items-center gap-1"
+            >
+              <span>/openapi.json</span>
+              <ExternalLink className="w-2.5 h-2.5" />
+            </a>
+            <a
+              href="/llms.txt"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="hover:text-white inline-flex items-center gap-1"
+            >
+              <span>/llms.txt</span>
+              <ExternalLink className="w-2.5 h-2.5" />
+            </a>
+            <a
+              href="/.well-known/mcp.json"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="hover:text-white inline-flex items-center gap-1"
+            >
+              <span>/mcp.json</span>
+              <ExternalLink className="w-2.5 h-2.5" />
+            </a>
+          </div>
+        </div>
+      }
+    >
+      <div className="space-y-5">
               {/* Instant Zero-Friction Action Strip */}
               <div className="space-y-3 pb-5 border-b border-rose-300/15">
                 <div className="flex items-center justify-between gap-2">
@@ -431,8 +415,8 @@ export function AgentMcpModal({ isOpen, onClose }: AgentMcpModalProps) {
                             { id: '480p', label: '480p' },
                             { id: '360p', label: '360p' },
                             { id: 'mp3_320k', label: 'MP3 320k' },
+                            { id: 'mp3_192k', label: 'MP3 192k' },
                             { id: 'mp3_128k', label: 'MP3 128k' },
-                            { id: 'm4a_256k', label: 'M4A 256k' },
                           ] as const
                         ).map((preset) => (
                           <button
@@ -585,29 +569,7 @@ export function AgentMcpModal({ isOpen, onClose }: AgentMcpModalProps) {
                   )}
                 </AnimatePresence>
               </div>
-
-              {/* Quiet Machine Specs Footer */}
-              <div className="pt-3 pb-safe border-t border-rose-300/15 flex flex-wrap items-center justify-between gap-2 text-[11px] text-rose-100/60">
-                <span>Machine endpoints:</span>
-                <div className="flex items-center gap-4 font-mono">
-                  <a href="/openapi.json" target="_blank" rel="noopener noreferrer" className="hover:text-white inline-flex items-center gap-1">
-                    <span>/openapi.json</span>
-                    <ExternalLink className="w-2.5 h-2.5" />
-                  </a>
-                  <a href="/llms.txt" target="_blank" rel="noopener noreferrer" className="hover:text-white inline-flex items-center gap-1">
-                    <span>/llms.txt</span>
-                    <ExternalLink className="w-2.5 h-2.5" />
-                  </a>
-                  <a href="/.well-known/mcp.json" target="_blank" rel="noopener noreferrer" className="hover:text-white inline-flex items-center gap-1">
-                    <span>/mcp.json</span>
-                    <ExternalLink className="w-2.5 h-2.5" />
-                  </a>
-                </div>
-              </div>
-            </div>
-          </motion.div>
-        </motion.div>
-      )}
-    </AnimatePresence>
+      </div>
+    </ModalSheet>
   );
 }

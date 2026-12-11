@@ -51,7 +51,7 @@ export const SEO_PAGES: SeoPageConfig[] = [
     category: 'platform',
     title: 'TikTok Video Downloader in 1080p MP4 & MP3 | WuKong Vid',
     description:
-      'Use the WuKong Vid TikTok video downloader to save public TikTok clips in 1080p, 720p, 480p, or 360p MP4 and extract 320kbps MP3 or M4A audio.',
+      'Use the WuKong Vid TikTok video downloader to save public TikTok clips in 1080p, 720p, 480p, or 360p MP4 and extract 320kbps MP3 audio.',
     h1: 'TikTok Video Downloader in HD MP4 and MP3 Audio',
     h2: 'Save Public TikTok Clips in Original Resolution or Compact Mobile Tiers',
     intro:
@@ -83,7 +83,7 @@ export const SEO_PAGES: SeoPageConfig[] = [
         bullets: [
           'Supports standard web links (/video/ID), mobile links (m.tiktok.com), short vm.tiktok.com links, and embed URLs',
           'Generates 1080p Full HD, 720p HD, 480p SD, and 360p Mobile Saver MP4 downloads',
-          'Extracts accompanying soundtracks in 320kbps, 192kbps, or 128kbps MP3 plus 256kbps M4A AAC',
+          'Extracts accompanying soundtracks in 320kbps, 192kbps, or 128kbps MP3 audio',
           'Works directly inside the web extractor, Batch Queue, REST API, and MCP server',
         ],
       },
@@ -104,7 +104,7 @@ export const SEO_PAGES: SeoPageConfig[] = [
       {
         question: 'Can I extract only the MP3 audio from a TikTok video?',
         answer:
-          'Yes. After analyzing any public TikTok link, switch to the Audio tab or pick MP3 320kbps, 192kbps, 128kbps, or M4A 256kbps directly.',
+          'Yes. After analyzing any public TikTok link, switch to the Audio tab or pick MP3 320kbps, 192kbps, or 128kbps directly.',
       },
       {
         question: 'Does the TikTok downloader support private accounts?',
@@ -120,7 +120,7 @@ export const SEO_PAGES: SeoPageConfig[] = [
     category: 'platform',
     title: 'Instagram Reel Downloader for MP4 Video & MP3 Audio | WuKong Vid',
     description:
-      'Download public Instagram Reels and video posts in HD MP4 or convert Reel audio into MP3 and M4A tracks with WuKong Vid.',
+      'Download public Instagram Reels and video posts in HD MP4 or convert Reel audio into MP3 tracks with WuKong Vid.',
     h1: 'Instagram Reel Downloader for Public Reels & Video Posts',
     h2: 'Extract Original MP4 Streams and Clean Audio Tracks in Seconds',
     intro:
@@ -134,7 +134,7 @@ export const SEO_PAGES: SeoPageConfig[] = [
       {
         label: 'Public Instagram Reel',
         url: 'https://www.instagram.com/reel/DTVTvUDj-b1/',
-        formatSummary: '1080p / 720p / 480p / 360p MP4 + MP3 & M4A',
+        formatSummary: '1080p / 720p / 480p / 360p MP4 + MP3',
       },
     ],
     sections: [
@@ -180,7 +180,7 @@ export const SEO_PAGES: SeoPageConfig[] = [
     h1: 'Facebook Video Downloader for Public Page & Watch Videos',
     h2: 'Extract Playable HD MP4 Video and 320kbps MP3 Audio Streams',
     intro:
-      'WuKong Vid makes it simple to save public Facebook videos from brand pages, Watch feeds, and mobile share links into clean MP4 files across 1080p, 720p, 480p, and 360p resolutions, or export standalone MP3 and M4A audio.',
+      'WuKong Vid makes it simple to save public Facebook videos from brand pages, Watch feeds, and mobile share links into clean MP4 files across 1080p, 720p, 480p, and 360p resolutions, or export standalone MP3 audio.',
     badgeText: 'Facebook Extractor',
     schemaType: 'TechArticle',
     lastmod: '2026-11-20',
@@ -224,13 +224,13 @@ export const SEO_PAGES: SeoPageConfig[] = [
     path: '/mp3-audio-extractor',
     navLabel: 'MP3 Audio Extractor',
     category: 'platform',
-    title: 'MP3 & M4A Audio Extractor (320kbps–128kbps) | WuKong Vid',
+    title: 'MP3 Audio Extractor (320kbps–128kbps) | WuKong Vid',
     description:
-      'Extract clean 320kbps, 192kbps, 128kbps MP3 and 256kbps M4A AAC audio tracks from public TikTok, Instagram, Facebook, X, Reddit, Vimeo, and direct video links.',
-    h1: 'MP3 & M4A Audio Extractor for Public Videos & Streams',
-    h2: 'Convert Public Video Links into Studio 320kbps MP3 or High-Efficiency M4A',
+      'Extract clean 320kbps, 192kbps, and 128kbps MP3 audio tracks from public TikTok, Instagram, Facebook, X, Reddit, Vimeo, and direct video links.',
+    h1: 'MP3 Audio Extractor for Public Videos & Streams',
+    h2: 'Convert Public Video Links into Studio 320kbps, 192kbps, or 128kbps MP3',
     intro:
-      'Need clean audio from a public video, podcast clip, speech, or social post? The WuKong Vid MP3 audio extractor decodes audio streams on the server and delivers tagged MP3 files (320kbps, 192kbps, 128kbps) or 256kbps M4A AAC audio.',
+      'Need clean audio from a public video, podcast clip, speech, or social post? The WuKong Vid MP3 audio extractor decodes audio streams on the server and delivers ID3-tagged MP3 files (320kbps, 192kbps, 128kbps).',
     badgeText: 'Audio Extractor',
     schemaType: 'TechArticle',
     lastmod: '2026-11-20',
@@ -238,33 +238,32 @@ export const SEO_PAGES: SeoPageConfig[] = [
     changefreq: 'weekly',
     examples: [
       {
-        label: 'Direct Video to 320kbps MP3 / 256kbps M4A',
+        label: 'Direct Video to 320kbps MP3',
         url: 'https://www.w3schools.com/html/mov_bbb.mp4',
-        formatSummary: 'MP3 320k / 192k / 128k + M4A 256k AAC',
+        formatSummary: 'MP3 320k / 192k / 128k',
       },
       {
         label: 'HLS .m3u8 Stream to MP3 Audio',
         url: 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8',
-        formatSummary: 'Real-time HLS audio transcoding to MP3 & M4A',
+        formatSummary: 'Real-time HLS audio transcoding to MP3',
       },
     ],
     sections: [
       {
         heading: 'Choose the Exact Audio Bitrate for Your Workflow',
         paragraphs: [
-          'Different projects call for different audio profiles. WuKong Vid exposes four validated audio output options on every compatible stream so you never over-download or lose clarity.',
+          'Different projects call for different audio profiles. WuKong Vid exposes three validated MP3 output options on every compatible stream so you never over-download or lose clarity.',
         ],
         bullets: [
           'MP3 320 kbps (Studio) — Maximum MP3 fidelity for music, mastering, and post-production',
           'MP3 192 kbps (Balanced) — Clean speech and dialogue quality with moderate file size',
           'MP3 128 kbps (Compact) — Lightweight voice memos and fast mobile previews',
-          'M4A 256 kbps (AAC) — Modern Apple- and hardware-friendly AAC container',
         ],
       },
       {
         heading: 'Direct Audio Download via API or MCP',
         paragraphs: [
-          'Call /api/download with format=mp3 and bitrate=320k (or format=m4a&bitrate=256k), or use the build_download_url and verify_download_stream MCP tools to obtain a tested audio download link.',
+          'Call /api/download with format=mp3 and bitrate=320k (or 192k / 128k), or use the build_download_url and verify_download_stream MCP tools to obtain a tested MP3 download link.',
         ],
         codeBlock: {
           label: 'Audio Download URL Pattern',
@@ -276,12 +275,12 @@ export const SEO_PAGES: SeoPageConfig[] = [
       {
         question: 'Does MP3 extraction work on HLS (.m3u8) streams too?',
         answer:
-          'Yes. HLS playlists are transcoded in real time into standard ID3-tagged MP3 files or fast-start M4A AAC containers.',
+          'Yes. HLS playlists are transcoded in real time into standard ID3-tagged MP3 files ready for immediate playback.',
       },
       {
         question: 'Can I preview audio before saving the file?',
         answer:
-          'Yes. Selecting any MP3 or M4A tier in the stream list loads an inline audio player powered by the media preview proxy.',
+          'Yes. Selecting any MP3 tier in the stream list loads an inline audio player powered by the media preview proxy.',
       },
     ],
     relatedPaths: ['/tiktok-video-downloader', '/api', '/mcp', '/how-it-works'],
@@ -296,7 +295,7 @@ export const SEO_PAGES: SeoPageConfig[] = [
     h1: 'MCP Server for AI Agents & Public Media Extraction',
     h2: 'Streamable HTTP Model Context Protocol Endpoint with OpenAPI Discovery',
     intro:
-      'WuKong Vid exposes a public, zero-auth Model Context Protocol (MCP) server at /mcp (and /api/mcp) supporting Streamable HTTP, JSON-RPC 2.0, and Server-Sent Events. AI assistants can inspect URLs, discover platform capabilities, extract MP4/MP3/M4A stream links, pull 320kbps MP3 audio directly, process up to 10 URLs in batch, and verify live download streams.',
+      'WuKong Vid exposes a public, zero-auth Model Context Protocol (MCP) server at /mcp (and /api/mcp) supporting Streamable HTTP, JSON-RPC 2.0, and Server-Sent Events. AI assistants can inspect URLs, discover platform capabilities, extract MP4 and MP3 stream links, pull 320kbps MP3 audio directly, process up to 10 URLs in batch, and verify live download streams.',
     badgeText: 'Model Context Protocol',
     schemaType: 'TechArticle',
     lastmod: '2026-11-26',
@@ -328,7 +327,7 @@ export const SEO_PAGES: SeoPageConfig[] = [
           'list_capabilities — Lists supported platforms, excluded platforms (YouTube), video/audio presets, and discovery links',
           'inspect_url_platform — Fast local URL classifier checking platform support, exclusions, and recommended tool call before extraction',
           'extract_media_streams — Resolves metadata, flat quickLinks (mp4_1080p..mp4_360p, mp3_320k..mp3_128k, oneStep), and optional verify_ready probe in a single call',
-          'extract_audio_mp3 — Dedicated fast-path tool returning verified 320k/192k/128k MP3 and 256k M4A AAC download links',
+          'extract_audio_mp3 — Dedicated fast-path tool returning verified 320k/192k/128k MP3 download links',
           'build_download_url — Constructs validated /api/download and /api/proxy-media URLs for custom format, bitrate, and scale_height parameters',
           'batch_extract_media — Concurrently resolves up to 10 public media URLs in a single tool call',
           'verify_download_stream — Probes an extracted /api/download stream to confirm valid playable media bytes before delivery',
@@ -379,11 +378,11 @@ export const SEO_PAGES: SeoPageConfig[] = [
     category: 'developer',
     title: 'Media Extraction REST API & OpenAPI Docs | WuKong Vid',
     description:
-      'Integrate the WuKong Vid media extraction API with POST /api/analyze, GET /api/download, /openapi.json, and /llms.txt for MP4, MP3, and M4A workflows.',
+      'Integrate the WuKong Vid media extraction API with POST /api/analyze, GET /api/download, /openapi.json, and /llms.txt for MP4 and MP3 workflows.',
     h1: 'Media Extraction REST API & OpenAPI 3.1 Documentation',
     h2: 'Programmatic Video & Audio Stream Resolution for Developers and Backends',
     intro:
-      'Build video workflows, creator utilities, or agent pipelines using our straightforward JSON and streaming HTTP endpoints. Extract metadata and stream variants with POST /api/analyze, then stream MP4, MP3, or M4A attachments directly via GET /api/download.',
+      'Build video workflows, creator utilities, or agent pipelines using our straightforward JSON and streaming HTTP endpoints. Extract metadata and stream variants with POST /api/analyze, then stream MP4 or MP3 attachments directly via GET /api/download.',
     badgeText: 'REST API Reference',
     schemaType: 'TechArticle',
     lastmod: '2026-11-20',
@@ -400,7 +399,7 @@ export const SEO_PAGES: SeoPageConfig[] = [
           'GET /api/quick-download — 1-step extract & stream endpoint (?url=...&quality=720p|mp3_320k) requiring only a single HTTP call',
           'POST /api/analyze — Accepts {"url": "https://..."} and returns normalized metadata, direct quickLinks map, and all quality tiers',
           'POST /api/batch-analyze — Concurrently resolves up to 10 public URLs in one request',
-          'GET /api/download — Streams MP4 (native or 720p/480p/360p scaled), MP3 (320k/192k/128k), or M4A (256k) attachments',
+          'GET /api/download — Streams MP4 (native or 720p/480p/360p scaled) or MP3 (320k/192k/128k) attachments',
           'GET /api/proxy-media — Streams inline range-friendly video/audio previews for web players',
           'GET /openapi.json — Complete machine-readable OpenAPI 3.1.0 specification',
         ],
@@ -443,11 +442,11 @@ const downloadUrl = \`{{ORIGIN}}/api/download?url=\${encodeURIComponent(bestMp4.
     category: 'resource',
     title: 'Supported Platforms & Output Formats | WuKong Vid',
     description:
-      'See every platform and media container supported by WuKong Vid: TikTok, Instagram, Facebook, X/Twitter, Reddit, Vimeo, HLS .m3u8, MP4, MP3, and M4A.',
+      'See every platform and media container supported by WuKong Vid: TikTok, Instagram, Facebook, X/Twitter, Reddit, Vimeo, HLS .m3u8, MP4, and MP3.',
     h1: 'Supported Platforms & Stream Output Matrix',
-    h2: 'Public Social Video Sources, Direct Streams, and Audio Containers',
+    h2: 'Public Social Video Sources, Direct Streams, and MP4 / MP3 Containers',
     intro:
-      'WuKong Vid pairs platform-specific extractors with universal HTML5 and HLS stream handling so creators and agents get reliable MP4, MP3, and M4A outputs from a single unified interface.',
+      'WuKong Vid pairs platform-specific extractors with universal HTML5 and HLS stream handling so creators and agents get reliable MP4 and MP3 outputs from a single unified interface.',
     badgeText: 'Platform Matrix',
     schemaType: 'WebPage',
     lastmod: '2026-11-20',
@@ -466,18 +465,17 @@ const downloadUrl = \`{{ORIGIN}}/api/download?url=\${encodeURIComponent(bestMp4.
           'X (Twitter) — Public video posts across x.com and twitter.com status links',
           'Reddit — Public Reddit hosted videos (v.redd.it and post permalinks)',
           'Vimeo — Public Vimeo video pages and progressive streams',
-          'Direct Media & Web — Direct .mp4, .webm, .mov files, HLS .m3u8 playlists, and public HTML5 video pages',
+          'Direct Media & Web — Direct media files converted into MP4/MP3, HLS .m3u8 playlists, and public HTML5 video pages',
         ],
       },
       {
         heading: 'Supported Download Qualities & Formats',
         paragraphs: [
-          'When a source provides high-resolution video, WuKong Vid makes native resolution available alongside fast scaled MP4 and multi-bitrate audio presets.',
+          'When a source provides high-resolution video, WuKong Vid makes native resolution available alongside fast scaled MP4 and multi-bitrate MP3 presets.',
         ],
         bullets: [
           'Video MP4: Native up to 4K (2160p) / 1440p / 1080p, plus 720p HD, 480p SD, and 360p Mobile Saver',
           'Audio MP3: 320 kbps Studio, 192 kbps Balanced, and 128 kbps Compact',
-          'Audio M4A: 256 kbps High-Efficiency AAC',
         ],
       },
       {
@@ -523,7 +521,7 @@ const downloadUrl = \`{{ORIGIN}}/api/download?url=\${encodeURIComponent(bestMp4.
       {
         heading: '2. Live Muxing, Resolution Scaling & Audio Conversion',
         paragraphs: [
-          'If a high-definition video separates audio and video streams, WuKong Vid muxes them on the fly into a single MP4 container. Need compact file sizes or audio only? Pick 480p, 360p, MP3 (320k/192k/128k), or M4A (256k) without installing local conversion tools.',
+          'If a high-definition video separates audio and video streams, WuKong Vid muxes them on the fly into a single MP4 container. Need compact file sizes or audio only? Pick 480p, 360p, or MP3 (320k/192k/128k) without installing local conversion tools.',
         ],
       },
       {
@@ -554,7 +552,7 @@ const downloadUrl = \`{{ORIGIN}}/api/download?url=\${encodeURIComponent(bestMp4.
     category: 'resource',
     title: 'WuKong Vid Blog — Media Extraction & AI Agent Guides | WuKong Vid',
     description:
-      'Read practical guides on MP4 resolution selection, 320kbps MP3 vs 256kbps M4A audio, batch workflows, and connecting AI agents to MCP media tools.',
+      'Read practical guides on MP4 resolution selection, 320kbps vs 192kbps vs 128kbps MP3 audio, batch workflows, and connecting AI agents to MCP media tools.',
     h1: 'WuKong Vid Engineering Blog & Creator Guides',
     h2: 'Practical Workflows for Creators, Editors, Developers, and AI Agents',
     intro:
@@ -573,10 +571,10 @@ const downloadUrl = \`{{ORIGIN}}/api/download?url=\${encodeURIComponent(bestMp4.
         ],
       },
       {
-        heading: 'Guide 2: MP3 320kbps vs 192kbps vs M4A 256kbps — Which Format Should You Save?',
+        heading: 'Guide 2: MP3 320kbps vs 192kbps vs 128kbps — Which Bitrate Should You Save?',
         paragraphs: [
           'MP3 remains the universal standard across DJ decks, older hardware players, and NLE timelines. Choosing 320kbps preserves high-frequency sparkle for music tracks, while 192kbps and 128kbps work cleanly for spoken word.',
-          'If your primary workflow stays inside Apple devices, Final Cut Pro, or modern mobile editors, 256kbps M4A (AAC) typically offers slightly cleaner compression efficiency at a smaller file size.',
+          'Every compatible clip is converted cleanly on the server into an ID3-tagged MP3 stream ready for desktop and mobile playback.',
         ],
       },
       {
@@ -609,7 +607,7 @@ const downloadUrl = \`{{ORIGIN}}/api/download?url=\${encodeURIComponent(bestMp4.
     h1: 'About WuKong Vid',
     h2: 'Built by Eyad Saber for Creators, Editors, Developers, and AI Agents',
     intro:
-      'WuKong Vid is a web utility and developer platform created by Eyad Saber to make extracting public MP4 videos and MP3/M4A audio clean, transparent, and automation-friendly.',
+      'WuKong Vid is a web utility and developer platform created by Eyad Saber to make extracting public MP4 videos and MP3 audio clean, transparent, and automation-friendly.',
     badgeText: 'About & Contact',
     schemaType: 'WebPage',
     lastmod: '2026-11-20',
@@ -834,7 +832,7 @@ export function renderSsrBodyHtml(page: SeoPageConfig | null, origin: string): s
   <h1>${escapeHtml(HOMEPAGE_SEO.h1)}</h1>
   <h2>${escapeHtml(HOMEPAGE_SEO.h2)}</h2>
   <p>${escapeHtml(HOMEPAGE_SEO.description)}</p>
-  <p>WuKong Vid serves as a TikTok video downloader, Instagram Reel downloader, Facebook video downloader, MP4 video downloader, MP3 audio extractor, M4A audio downloader, batch video downloader, media extraction API, MCP server for AI agents, and public video stream extractor.</p>
+  <p>WuKong Vid serves as a TikTok video downloader, Instagram Reel downloader, Facebook video downloader, MP4 video downloader, MP3 audio extractor, batch video downloader, media extraction API, MCP server for AI agents, and public video stream extractor.</p>
   <p>${escapeHtml(HOMEPAGE_SEO.notice)}</p>
   <nav aria-label="Site Directory"><a href="/">Home</a> · ${navLinks}</nav>
 </main></div>`;

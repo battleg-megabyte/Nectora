@@ -1,7 +1,6 @@
 import { useState, useEffect } from 'react';
 import {
   ScanSearch,
-  X,
   Zap,
   Globe2,
   Clock,
@@ -14,8 +13,9 @@ import {
   AlertCircle,
   RotateCw,
 } from 'lucide-react';
-import { motion, AnimatePresence } from 'motion/react';
+import { motion } from 'motion/react';
 import { MediaMetadata, VideoAnalysisResult, FastTagsResult, SearchContextResult } from '../types';
+import { ModalSheet } from './ModalSheet';
 
 interface AiAnalysisPanelProps {
   media: MediaMetadata;
@@ -51,15 +51,6 @@ export function AiAnalysisPanel({ media, isOpen, onClose }: AiAnalysisPanelProps
     setSearchError(null);
     setActiveTab('deep');
   }, [media.id]);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [isOpen, onClose]);
 
   const runDeepAnalysis = async () => {
     try {
@@ -190,86 +181,48 @@ export function AiAnalysisPanel({ media, isOpen, onClose }: AiAnalysisPanelProps
   ];
 
   return (
-    <AnimatePresence>
-      {isOpen && (
-        <motion.div
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: 0.16 }}
-          onClick={onClose}
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center sm:p-4 bg-black/80 backdrop-blur-md"
-        >
-          <motion.div
-            initial={{ opacity: 0, y: 20 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 16 }}
-            transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-            onClick={(e) => e.stopPropagation()}
-            role="dialog"
-            aria-modal="true"
-            aria-label="Media Insights"
-            className="relative w-full max-w-3xl max-h-[90dvh] sm:max-h-[88dvh] wk-sheet rounded-t-[36px] sm:rounded-[32px] shadow-2xl flex flex-col overflow-hidden"
-          >
-            {/* Mobile Sheet Handle */}
-            <div className="sm:hidden pt-3 pb-1 flex justify-center">
-              <div className="w-10 h-1 rounded-full bg-rose-300/35" />
-            </div>
-
-            {/* Header */}
-            <div className="flex items-center justify-between px-5 sm:px-6 py-4 border-b border-rose-300/15">
-              <div className="flex items-center gap-3 min-w-0">
-                <ScanSearch className="w-5 h-5 text-rose-400 shrink-0" />
-                <div className="min-w-0">
-                  <h3 className="font-display font-semibold text-base text-white truncate">
-                    Media Insights
-                  </h3>
-                  <p className="text-xs text-rose-100/65 truncate">{media.title}</p>
-                </div>
-              </div>
+    <ModalSheet
+      isOpen={isOpen}
+      onClose={onClose}
+      maxWidth="3xl"
+      title="Media Insights"
+      subtitle={`${media.platform} · ${media.title}`}
+      icon={<ScanSearch className="w-4 h-4 text-rose-400" />}
+      closeLabel="Close panel"
+      subHeader={
+        <div className="flex items-center gap-6 px-5 sm:px-6 border-b border-rose-300/15 overflow-x-auto bg-[#0D0510]/40">
+          {tabs.map((tab) => {
+            const Icon = tab.icon;
+            const active = activeTab === tab.id;
+            return (
               <button
+                key={tab.id}
                 type="button"
-                onClick={onClose}
-                aria-label="Close panel"
-                className="w-9 h-9 rounded-full flex items-center justify-center text-rose-100/60 hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer"
+                onClick={() => {
+                  setActiveTab(tab.id);
+                  tab.onEnter();
+                }}
+                className={`relative flex items-center gap-1.5 py-3 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  active ? 'text-white' : 'text-rose-100/55 hover:text-white'
+                }`}
               >
-                <X className="w-4 h-4" />
+                <Icon className={`w-3.5 h-3.5 ${active ? 'text-rose-400' : ''}`} />
+                <span>{tab.label}</span>
+                {active && (
+                  <motion.span
+                    layoutId="ai-panel-underline"
+                    transition={{ type: 'spring', stiffness: 450, damping: 34 }}
+                    className="absolute inset-x-0 bottom-0 h-0.5 bg-gradient-to-r from-rose-400 to-pink-400 rounded-full"
+                  />
+                )}
               </button>
-            </div>
-
-            {/* Clean Underline Tabs */}
-            <div className="flex items-center gap-6 px-5 sm:px-6 border-b border-rose-300/15 overflow-x-auto">
-              {tabs.map((tab) => {
-                const Icon = tab.icon;
-                const active = activeTab === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => {
-                      setActiveTab(tab.id);
-                      tab.onEnter();
-                    }}
-                    className={`relative flex items-center gap-1.5 py-3 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      active ? 'text-white' : 'text-rose-100/55 hover:text-white'
-                    }`}
-                  >
-                    <Icon className={`w-3.5 h-3.5 ${active ? 'text-rose-400' : ''}`} />
-                    <span>{tab.label}</span>
-                    {active && (
-                      <motion.span
-                        layoutId="ai-panel-underline"
-                        transition={{ type: 'spring', stiffness: 450, damping: 34 }}
-                        className="absolute inset-x-0 bottom-0 h-0.5 bg-gradient-to-r from-rose-400 to-pink-400 rounded-full"
-                      />
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-
-            {/* Body */}
-            <div className="p-5 sm:p-6 pb-safe overflow-y-auto space-y-6 flex-1">
+            );
+          })}
+        </div>
+      }
+      bodyClassName="p-5 sm:p-6 space-y-6"
+    >
+      <div>
               {activeTab === 'deep' && (
                 <div>
                   {loadingDeep && (
@@ -529,9 +482,6 @@ export function AiAnalysisPanel({ media, isOpen, onClose }: AiAnalysisPanelProps
                 </div>
               )}
             </div>
-          </motion.div>
-        </motion.div>
-      )}
-    </AnimatePresence>
+    </ModalSheet>
   );
 }

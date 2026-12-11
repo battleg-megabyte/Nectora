@@ -5,20 +5,49 @@ import { AdapterResult, MediaMetadata, PlatformType, QualityOption } from '../ty
 import { formatBytes, formatDuration } from './base.js';
 import { getPlatformSecurityCookies, sanitizeHttpUrl } from '../security.js';
 
+let cachedYtDlpPath: string | null = null;
+
 function getYtDlpPath(): string {
+  if (cachedYtDlpPath) return cachedYtDlpPath;
+
   const localBin = path.join(process.cwd(), 'bin', 'yt-dlp');
   if (fs.existsSync(localBin)) {
     try {
-      fs.chmodSync(localBin, 0o755);
-    } catch {}
-    return localBin;
+      fs.accessSync(localBin, fs.constants.X_OK);
+      cachedYtDlpPath = localBin;
+      return localBin;
+    } catch {
+      try {
+        fs.chmodSync(localBin, 0o755);
+        fs.accessSync(localBin, fs.constants.X_OK);
+        cachedYtDlpPath = localBin;
+        return localBin;
+      } catch {
+        // Fallback: copy to writable /tmp/yt-dlp when bin/yt-dlp isn't chmoddable
+        try {
+          const tmpBin = '/tmp/yt-dlp';
+          const srcStat = fs.statSync(localBin);
+          const needsCopy = !fs.existsSync(tmpBin) || fs.statSync(tmpBin).size !== srcStat.size;
+          if (needsCopy) {
+            fs.copyFileSync(localBin, tmpBin);
+          }
+          fs.chmodSync(tmpBin, 0o755);
+          cachedYtDlpPath = tmpBin;
+          return tmpBin;
+        } catch {}
+      }
+    }
   }
+
   if (fs.existsSync('/tmp/yt-dlp')) {
     try {
       fs.chmodSync('/tmp/yt-dlp', 0o755);
     } catch {}
+    cachedYtDlpPath = '/tmp/yt-dlp';
     return '/tmp/yt-dlp';
   }
+
+  cachedYtDlpPath = 'yt-dlp';
   return 'yt-dlp';
 }
 
@@ -38,7 +67,11 @@ export function extractWithYtDlp(
       '--no-check-certificates',
       '--geo-bypass',
       '--socket-timeout',
-      '15',
+      '8',
+      '--retries',
+      '1',
+      '--extractor-retries',
+      '1',
       '--user-agent',
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
       '--add-header',
@@ -54,7 +87,7 @@ export function extractWithYtDlp(
     execFile(
       ytDlpBin,
       args,
-      { timeout: 25000, maxBuffer: 12 * 1024 * 1024 },
+      { timeout: 14000, maxBuffer: 12 * 1024 * 1024 },
       (error, stdout, stderr) => {
         if (error || !stdout.trim()) {
           const errMsg = stderr || error?.message || 'yt-dlp extraction failed';

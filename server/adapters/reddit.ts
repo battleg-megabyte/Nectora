@@ -2,7 +2,7 @@ import { PlatformAdapter, formatDuration } from './base.js';
 import { AdapterResult, MediaMetadata, QualityOption } from '../types.js';
 import { validateSafeUrl, safeFetch, sanitizeHttpUrl } from '../security.js';
 import { extractWithYtDlp } from './ytdlp.js';
-import { normalizeResolutionFromDimensions } from './probe.js';
+import { normalizeResolutionFromDimensions, parseHlsMasterVariants } from './probe.js';
 
 export class RedditAdapter implements PlatformAdapter {
   readonly platformName = 'Reddit';
@@ -17,11 +17,169 @@ export class RedditAdapter implements PlatformAdapter {
         host === 'old.reddit.com' ||
         host === 'v.redd.it' ||
         host === 'redd.it' ||
+        host === 'vxreddit.com' ||
+        host === 'www.vxreddit.com' ||
         host.endsWith('.reddit.com')
       );
     } catch {
       return false;
     }
+  }
+
+  private async resolveVredditAudioUrl(baseUrl: string): Promise<string | undefined> {
+    const audioCandidates = [
+      `${baseUrl}/DASH_AUDIO_128.mp4`,
+      `${baseUrl}/DASH_AUDIO_64.mp4`,
+      `${baseUrl}/DASH_audio.mp4`,
+      `${baseUrl}/audio`,
+    ];
+    try {
+      return await Promise.any(
+        audioCandidates.map(async (candidate) => {
+          const { response: headRes } = await safeFetch(candidate, {
+            method: 'HEAD',
+            signal: AbortSignal.timeout(2000),
+          });
+          await headRes.body?.cancel().catch(() => {});
+          if (headRes.ok) return candidate;
+          throw new Error('Not found');
+        })
+      );
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async tryVxReddit(targetUrl: string, originalUrl: string): Promise<AdapterResult> {
+    const parsed = new URL(targetUrl);
+    if (!parsed.pathname || parsed.pathname === '/') {
+      throw new Error('Missing Reddit post path');
+    }
+
+    const vxUrl = `https://www.vxreddit.com${parsed.pathname}${parsed.search}`;
+    const res = await fetch(vxUrl, {
+      signal: AbortSignal.timeout(4500),
+      headers: {
+        'User-Agent': 'Discordbot/2.0 (+https://discordapp.com)',
+        Accept: 'text/html',
+      },
+    });
+    if (!res.ok) throw new Error(`VxReddit HTTP ${res.status}`);
+    const html = await res.text();
+
+    const streamMatch =
+      html.match(/<meta[^>]+property=["']og:video(?::secure_url|:url)?["'][^>]+content=["']([^"']+)["']/i) ||
+      html.match(/<meta[^>]+name=["']twitter:player:stream["'][^>]+content=["']([^"']+)["']/i) ||
+      html.match(/<source[^>]+src=["']([^"']+)["']/i);
+    if (!streamMatch?.[1]) throw new Error('VxReddit returned no video tag');
+
+    const rawStream = streamMatch[1].replace(/&amp;/g, '&').trim();
+    const resolvedStream = rawStream.startsWith('/') ? `https://www.vxreddit.com${rawStream}` : rawStream;
+    const cleanStream = sanitizeHttpUrl(resolvedStream);
+    if (!cleanStream) throw new Error('Unsafe VxReddit stream URL');
+
+    const safeStream = await validateSafeUrl(cleanStream);
+    if (!safeStream.safe) throw new Error('Unsafe VxReddit stream URL');
+
+    const titleMatch =
+      html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i) ||
+      html.match(/<title>([^<]+)<\/title>/i);
+    const thumbMatch =
+      html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i);
+
+    const qualities: QualityOption[] = [];
+    const isHls = cleanStream.toLowerCase().includes('.m3u8');
+
+    if (isHls) {
+      const variants = await parseHlsMasterVariants(cleanStream);
+      if (variants.length > 0) {
+        variants.forEach((v, idx) => {
+          qualities.push({
+            id: `${v.resolution}_${idx}`,
+            label: v.width && v.height ? `${v.resolution} (${v.width}×${v.height}) · MP4` : `${v.resolution} · MP4`,
+            resolution: v.resolution,
+            format: 'mp4',
+            url: v.url,
+            audioUrl: v.audioOnlyUrl && v.audioOnlyUrl !== v.url ? v.audioOnlyUrl : undefined,
+            width: v.width,
+            height: v.height,
+            isNative: idx === 0,
+            hasAudio: true,
+          });
+        });
+        const bestAud = variants[0]?.audioOnlyUrl || variants[variants.length - 1]?.url;
+        if (bestAud) {
+          qualities.push({
+            id: 'audio',
+            label: 'MP3 Audio (320 kbps)',
+            resolution: 'audio',
+            format: 'mp3',
+            bitrateKbps: 320,
+            url: bestAud,
+            isNative: true,
+            hasAudio: true,
+          });
+        }
+      }
+    }
+
+    if (qualities.length === 0) {
+      let audioUrl: string | undefined;
+      if (cleanStream.includes('v.redd.it') && cleanStream.includes('/DASH_')) {
+        const baseUrl = cleanStream.split('/DASH_')[0];
+        audioUrl = await this.resolveVredditAudioUrl(baseUrl);
+      }
+      const hasRealAudio = Boolean(audioUrl) || !cleanStream.includes('/DASH_');
+      const dashHeightMatch = cleanStream.match(/DASH_(\d{3,4})/i);
+      const height = dashHeightMatch ? parseInt(dashHeightMatch[1], 10) : undefined;
+      const resLabel = normalizeResolutionFromDimensions(undefined, height) || 'original';
+
+      qualities.push({
+        id: resLabel,
+        label: resLabel !== 'original' ? `${resLabel} · MP4` : 'Original MP4 Stream',
+        resolution: resLabel,
+        format: 'mp4',
+        url: cleanStream,
+        audioUrl,
+        height,
+        isNative: true,
+        hasAudio: hasRealAudio,
+      });
+
+      if (hasRealAudio) {
+        qualities.push({
+          id: 'audio',
+          label: 'MP3 Audio (320 kbps)',
+          resolution: 'audio',
+          format: 'mp3',
+          bitrateKbps: 320,
+          url: audioUrl || cleanStream,
+          isNative: true,
+          hasAudio: true,
+        });
+      }
+    }
+
+    const postIdMatch = parsed.pathname.match(/\/comments\/([a-z0-9]+)/i);
+    return {
+      success: true,
+      data: {
+        id: postIdMatch?.[1] || `reddit_${Date.now()}`,
+        originalUrl,
+        platform: 'reddit',
+        title: titleMatch?.[1]?.replace(/&amp;/g, '&').trim() || 'Reddit Video',
+        description: `Reddit video from ${parsed.pathname}`,
+        author: {
+          name: 'Reddit Creator',
+          username: 'reddit_user',
+          profileUrl: 'https://www.reddit.com',
+        },
+        thumbnailUrl: sanitizeHttpUrl(thumbMatch?.[1]?.replace(/&amp;/g, '&') || ''),
+        qualities,
+        extractedAt: new Date().toISOString(),
+        sourceType: 'video',
+      },
+    };
   }
 
   private async tryJsonApi(targetUrl: string, originalUrl: string): Promise<AdapterResult> {
@@ -32,7 +190,7 @@ export class RedditAdapter implements PlatformAdapter {
     const cleanPath = parsed.pathname.replace(/\/+$/, '');
     const jsonUrl = `https://www.reddit.com${cleanPath}.json`;
     const jsonRes = await fetch(jsonUrl, {
-      signal: AbortSignal.timeout(5500),
+      signal: AbortSignal.timeout(4500),
       headers: {
         'User-Agent': 'WuKong-Vid/2.0 (Media Extractor)',
         Accept: 'application/json',
@@ -58,31 +216,13 @@ export class RedditAdapter implements PlatformAdapter {
     if (!cleanVideoSrc) {
       throw new Error('Unsafe Reddit video URL');
     }
-    const baseUrl = cleanVideoSrc.split('/DASH_')[0];
+
+    const hlsUrl = sanitizeHttpUrl(String(redditVideo?.hls_url || '').replace(/&amp;/g, '&'));
     let audioUrl: string | undefined;
 
-    if (baseUrl && cleanVideoSrc.includes('v.redd.it') && redditVideo?.has_audio !== false) {
-      const audioCandidates = [
-        `${baseUrl}/DASH_AUDIO_128.mp4`,
-        `${baseUrl}/DASH_AUDIO_64.mp4`,
-        `${baseUrl}/DASH_audio.mp4`,
-        `${baseUrl}/audio`,
-      ];
-      try {
-        audioUrl = await Promise.any(
-          audioCandidates.map(async (candidate) => {
-            const { response: headRes } = await safeFetch(candidate, {
-              method: 'HEAD',
-              signal: AbortSignal.timeout(2200),
-            });
-            await headRes.body?.cancel().catch(() => {});
-            if (headRes.ok) return candidate;
-            throw new Error('Not found');
-          })
-        );
-      } catch {
-        // Optional separate audio track unavailable
-      }
+    if (cleanVideoSrc.includes('v.redd.it') && cleanVideoSrc.includes('/DASH_') && redditVideo?.has_audio !== false) {
+      const baseUrl = cleanVideoSrc.split('/DASH_')[0];
+      audioUrl = await this.resolveVredditAudioUrl(baseUrl);
     }
 
     const width = Number(redditVideo?.width) || undefined;
@@ -111,6 +251,25 @@ export class RedditAdapter implements PlatformAdapter {
         hasAudio: hasRealAudio,
       },
     ];
+
+    if (hlsUrl && hlsUrl !== cleanVideoSrc) {
+      const variants = await parseHlsMasterVariants(hlsUrl);
+      variants.forEach((v, idx) => {
+        if (v.resolution === resLabel) return;
+        qualities.push({
+          id: `${v.resolution}_hls_${idx}`,
+          label: v.width && v.height ? `${v.resolution} (${v.width}×${v.height}) · HLS` : `${v.resolution} · HLS`,
+          resolution: v.resolution,
+          format: 'mp4',
+          url: v.url,
+          audioUrl: (v.audioOnlyUrl && v.audioOnlyUrl !== v.url ? v.audioOnlyUrl : undefined) || audioUrl,
+          width: v.width,
+          height: v.height,
+          isNative: false,
+          hasAudio: Boolean(v.audioOnlyUrl || audioUrl),
+        });
+      });
+    }
 
     if (hasRealAudio) {
       qualities.push({
@@ -161,10 +320,10 @@ export class RedditAdapter implements PlatformAdapter {
         try {
           const { response: res, finalUrl } = await safeFetch(url, {
             method: 'GET',
-            signal: AbortSignal.timeout(5000),
+            signal: AbortSignal.timeout(4500),
             headers: {
               'User-Agent':
-                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
             },
           });
           await res.body?.cancel().catch(() => {});
@@ -179,6 +338,7 @@ export class RedditAdapter implements PlatformAdapter {
       try {
         return await Promise.any([
           this.tryJsonApi(targetUrl, url),
+          this.tryVxReddit(targetUrl, url),
           (async () => {
             const ytRes = await extractWithYtDlp(targetUrl, 'reddit', cookies);
             if (ytRes.success && ytRes.data) return ytRes;

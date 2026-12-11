@@ -21,6 +21,7 @@ import {
   Check,
   Copy,
   Play,
+  RotateCw,
   SlidersHorizontal,
   Zap,
 } from 'lucide-react';
@@ -73,6 +74,8 @@ export default function App() {
   const [selectedQualityChip, setSelectedQualityChip] = useState<'best' | 'mp3'>('best');
   const [extractionStep, setExtractionStep] = useState(0);
   const analyzeAbortRef = useRef<AbortController | null>(null);
+  const lastAnalyzeUrlRef = useRef<string>('');
+  const extractCacheRef = useRef<Map<string, { data: MediaMetadata; expiresAt: number }>>(new Map());
 
   // Modals state
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -121,12 +124,20 @@ export default function App() {
   }, [activeSeoPage]);
 
   const handleNavigate = (path: string, exampleUrl?: string) => {
+    const prevPath = currentPath;
     const norm = normalizeSeoPath(path);
     if (typeof window !== 'undefined' && normalizeSeoPath(window.location.pathname) !== norm) {
       window.history.pushState({}, '', norm);
     }
     if (norm !== currentPath) {
       setCurrentPath(norm);
+    }
+    if (
+      norm === '/mp3-audio-extractor' ||
+      norm === '/tiktok-to-mp3' ||
+      (exampleUrl && (prevPath === '/mp3-audio-extractor' || prevPath === '/tiktok-to-mp3'))
+    ) {
+      setSelectedQualityChip('mp3');
     }
     if (exampleUrl) {
       setPrefillUrl(exampleUrl);
@@ -211,10 +222,26 @@ export default function App() {
     handleNavigate('/');
   };
 
-  const handleAnalyzeUrl = async (url: string) => {
+  const handleAnalyzeUrl = async (url: string, bypassCache = false) => {
+    const trimmed = url.trim();
+    if (!trimmed) return;
+    lastAnalyzeUrlRef.current = trimmed;
+
     if (analyzeAbortRef.current) {
       analyzeAbortRef.current.abort();
     }
+
+    const cacheHit = !bypassCache ? extractCacheRef.current.get(trimmed) : undefined;
+    if (cacheHit && cacheHit.expiresAt > Date.now()) {
+      setErrorMessage(null);
+      setMedia(cacheHit.data);
+      setStatus('found');
+      setTimeout(() => {
+        document.getElementById('media-result-card')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 60);
+      return;
+    }
+
     const controller = new AbortController();
     analyzeAbortRef.current = controller;
 
@@ -223,10 +250,11 @@ export default function App() {
     setMedia(null);
 
     try {
+      const preferredQuality = selectedQualityChip === 'mp3' ? 'mp3_320k' : '1080p';
       const res = await fetch('/api/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url }),
+        body: JSON.stringify({ url: trimmed, preferred_quality: preferredQuality }),
         signal: controller.signal,
       });
 
@@ -243,6 +271,13 @@ export default function App() {
 
       const data: MediaMetadata = await res.json();
       if (controller.signal.aborted) return;
+
+      if (extractCacheRef.current.size >= 25) {
+        const oldestKey = extractCacheRef.current.keys().next().value;
+        if (oldestKey) extractCacheRef.current.delete(oldestKey);
+      }
+      extractCacheRef.current.set(trimmed, { data, expiresAt: Date.now() + 90_000 });
+
       setMedia(data);
       setStatus('found');
 
@@ -385,7 +420,7 @@ export default function App() {
                   >
                     Download Public Videos &amp; Audio in{' '}
                     <span className="bg-gradient-to-r from-rose-300 via-pink-300 to-white bg-clip-text text-transparent">
-                      MP4, MP3, and M4A
+                      MP4 and MP3
                     </span>
                   </h1>
                 </div>
@@ -414,13 +449,25 @@ export default function App() {
                 {status === 'error' && errorMessage && (
                   <div
                     role="alert"
-                    className="wk-slide-up w-full max-w-3xl mx-auto mt-8 px-2 py-3.5 border-t border-b border-red-400/35 text-red-100 flex items-center gap-3"
+                    className="wk-slide-up w-full max-w-3xl mx-auto mt-8 px-2 py-3.5 border-t border-b border-red-400/35 text-red-100 flex flex-wrap items-center justify-between gap-3"
                   >
-                    <AlertCircle className="w-5 h-5 text-red-400 shrink-0" />
-                    <div className="text-xs sm:text-sm min-w-0">
-                      <span className="font-semibold text-red-100">Unable to extract media — </span>
-                      <span className="text-red-200/90">{errorMessage}</span>
+                    <div className="flex items-center gap-3 min-w-0 flex-1">
+                      <AlertCircle className="w-5 h-5 text-red-400 shrink-0" />
+                      <div className="text-xs sm:text-sm min-w-0">
+                        <span className="font-semibold text-red-100">Unable to extract media — </span>
+                        <span className="text-red-200/90">{errorMessage}</span>
+                      </div>
                     </div>
+                    {lastAnalyzeUrlRef.current && (
+                      <button
+                        type="button"
+                        onClick={() => handleAnalyzeUrl(lastAnalyzeUrlRef.current, true)}
+                        className="inline-flex items-center gap-1.5 px-3.5 min-h-[36px] rounded-full text-xs font-semibold bg-white/[0.08] hover:bg-white/[0.15] text-white border border-red-300/30 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <RotateCw className="w-3.5 h-3.5 text-rose-300" />
+                        <span>Retry</span>
+                      </button>
+                    )}
                   </div>
                 )}
 
@@ -472,7 +519,12 @@ export default function App() {
                             <p className="text-xs font-medium text-white truncate">{item.title}</p>
                             <p className="text-[11px] text-rose-100/65 font-mono tabular-nums mt-0.5 truncate">
                               <span className="capitalize font-sans text-rose-200">{item.platform}</span> ·{' '}
-                              {item.resolution} · {item.format.toUpperCase()}
+                              {item.format.toLowerCase() === 'mp3' && item.bitrateKbps
+                                ? `${item.bitrateKbps} kbps`
+                                : item.resolution === 'audio'
+                                  ? '320 kbps'
+                                  : item.resolution}{' '}
+                              · {item.format.toUpperCase()}
                               {item.fileSizeFormatted ? ` · ${item.fileSizeFormatted}` : ''}
                             </p>
                           </div>
@@ -507,15 +559,15 @@ export default function App() {
                       <div className="flex items-center gap-2.5">
                         <SlidersHorizontal className="w-4 h-4 text-rose-400 shrink-0" />
                         <h3 className="font-display font-semibold text-sm sm:text-base text-white group-hover:text-rose-200 transition-colors">
-                          MP4, MP3 &amp; M4A Extractor
+                          MP4 &amp; MP3 Extractor
                         </h3>
                       </div>
                       <p className="text-xs sm:text-[13px] text-rose-100/75 leading-relaxed">
-                        Save native 4K–360p MP4 plus 320kbps MP3 and 256kbps M4A audio across social platforms and direct streams.
+                        Save native 4K–360p MP4 plus 320kbps, 192kbps, and 128kbps MP3 audio across social platforms and direct streams.
                       </p>
                     </div>
                     <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-rose-300 group-hover:text-white transition-colors">
-                      <span>Explore MP3 &amp; M4A</span>
+                      <span>Explore MP3 Audio</span>
                       <ArrowRight className="w-3.5 h-3.5 group-hover:translate-x-1 transition-transform" />
                     </span>
                   </a>

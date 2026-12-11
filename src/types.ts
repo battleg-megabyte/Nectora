@@ -14,7 +14,7 @@ export interface QualityOption {
   id: string;
   label: string;
   resolution: string;
-  format: 'mp4' | 'mp3' | 'm4a' | 'webm';
+  format: 'mp4' | 'mp3';
   url: string;
   audioUrl?: string;
   isNative: boolean;
@@ -61,6 +61,9 @@ export interface DownloadHistoryItem {
   downloadedAt: number;
   authorName?: string;
   fileSizeFormatted?: string;
+  audioUrl?: string;
+  bitrateKbps?: number;
+  savedFilename?: string;
 }
 
 export interface VideoAnalysisResult {

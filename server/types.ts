@@ -11,10 +11,10 @@ export type PlatformType =
   | 'unsupported';
 
 export interface QualityOption {
-  id: string; // e.g. '2160p', '1080p', '720p', '480p', '360p', 'audio_320k', 'audio_192k', 'audio_128k', 'audio_m4a'
+  id: string; // e.g. '2160p', '1080p', '720p', '480p', '360p', 'mp3_320k', 'mp3_192k', 'mp3_128k'
   label: string; // e.g. '1080p Full HD'
   resolution: string; // '2160p' | '1440p' | '1080p' | '720p' | '480p' | '360p' | 'audio'
-  format: 'mp4' | 'mp3' | 'm4a' | 'webm';
+  format: 'mp4' | 'mp3';
   url: string;
   audioUrl?: string;
   isNative: boolean;

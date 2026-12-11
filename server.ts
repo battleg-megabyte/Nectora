@@ -1,12 +1,12 @@
 import express, { Request, Response } from 'express';
 import path from 'path';
+import { fileURLToPath } from 'node:url';
 import fs from 'node:fs';
 import dns from 'node:dns';
 import http from 'node:http';
 import dotenv from 'dotenv';
 import { Readable } from 'node:stream';
 import { spawn } from 'child_process';
-import { createServer as createViteServer } from 'vite';
 
 dns.setDefaultResultOrder('ipv4first');
 import { adapterManager } from './server/adapters/index.js';
@@ -16,6 +16,7 @@ import {
   validateFfmpegRemoteUrl,
   sanitizeHttpUrl,
   sanitizeFilename,
+  sanitizeId3Metadata,
   sanitizeCookieHeader,
   sanitizeMediaFormat,
   sanitizeAudioBitrate,
@@ -53,7 +54,7 @@ import {
 
 dotenv.config();
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 function getFfmpegPath(): string {
   const candidates = ['/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg'];
@@ -63,6 +64,119 @@ function getFfmpegPath(): string {
     }
   }
   return 'ffmpeg';
+}
+
+function getFfprobePath(): string {
+  const candidates = ['/usr/bin/ffprobe', '/usr/local/bin/ffprobe'];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return 'ffprobe';
+}
+
+interface AudioStreamProbe {
+  channels?: number;
+  channel_layout?: string;
+  sample_rate?: number;
+}
+
+async function probeAudioStreamLayout(inputPath: string): Promise<AudioStreamProbe | null> {
+  return new Promise((resolve) => {
+    const proc = spawn(getFfprobePath(), [
+      '-v', 'error',
+      '-select_streams', 'a:0',
+      '-show_entries', 'stream=channels,channel_layout,sample_rate',
+      '-of', 'json',
+      inputPath,
+    ]);
+    let out = '';
+    const timer = setTimeout(() => {
+      try {
+        proc.kill('SIGKILL');
+      } catch {}
+      resolve(null);
+    }, 3500);
+
+    proc.stdout.on('data', (d) => {
+      out += d.toString();
+    });
+    proc.on('error', () => {
+      clearTimeout(timer);
+      resolve(null);
+    });
+    proc.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0 || !out.trim()) {
+        resolve(null);
+        return;
+      }
+      try {
+        const parsed = JSON.parse(out);
+        const s = Array.isArray(parsed?.streams) ? parsed.streams[0] : null;
+        if (!s) {
+          resolve(null);
+          return;
+        }
+        resolve({
+          channels: typeof s.channels === 'number' ? s.channels : Number(s.channels) || undefined,
+          channel_layout: typeof s.channel_layout === 'string' ? s.channel_layout : undefined,
+          sample_rate: s.sample_rate ? Number(s.sample_rate) || undefined : undefined,
+        });
+      } catch {
+        resolve(null);
+      }
+    });
+  });
+}
+
+function needsManualChannelPan(probe?: AudioStreamProbe | null): boolean {
+  if (!probe) return false;
+  const ch = probe.channels ?? 0;
+  const layout = (probe.channel_layout || '').trim().toLowerCase();
+  return !layout || layout === 'unknown' || ch > 8;
+}
+
+function buildSafeAudioNormalizationArgs(
+  probe?: AudioStreamProbe | null,
+  forcePan = false
+): string[] {
+  const usePan = forcePan || needsManualChannelPan(probe);
+  if (usePan) {
+    const panExpr =
+      probe?.channels === 1
+        ? 'pan=stereo|c0=c0|c1=c0'
+        : 'pan=stereo|c0=c0|c1=c1';
+    return [
+      '-af',
+      `${panExpr},aresample=44100:async=1:first_pts=0`,
+      '-ar',
+      '44100',
+      '-ac',
+      '2',
+    ];
+  }
+  return [
+    '-af',
+    'aresample=44100:async=1:first_pts=0',
+    '-ar',
+    '44100',
+    '-ac',
+    '2',
+  ];
+}
+
+function isAudioResamplerError(stderr: string): boolean {
+  return (
+    stderr.includes('auto_resampler') ||
+    stderr.includes('Failed to configure output pad') ||
+    stderr.includes('Error reinitializing filters') ||
+    stderr.includes('Failed to inject frame into filter network') ||
+    stderr.includes('Rematrix is needed') ||
+    stderr.includes('Unsupported channel layout') ||
+    stderr.includes('Invalid argument')
+  );
 }
 
 function isHlsStreamUrl(targetUrl: string): boolean {
@@ -147,7 +261,7 @@ function buildFfmpegHttpArgs(parsedUrl: URL, clientCookies?: string, isHls = fal
     '-rw_timeout',
     '12000000',
     '-protocol_whitelist',
-    'http,https,tcp,tls,crypto',
+    'http,https,httpproxy,tcp,tls,crypto',
     '-user_agent',
     upstreamHeaders['User-Agent'],
   ];
@@ -197,9 +311,10 @@ function spawnGuardedFfmpegStream(options: {
   contentType: string;
   cleanAsciiFilename?: string;
   safeFilename?: string;
+  acceptRanges?: string;
   onEmptyFailure?: (stderrLog: string) => Promise<void>;
 }) {
-  const { ffArgs, res, req, contentType, cleanAsciiFilename, safeFilename, onEmptyFailure } = options;
+  const { ffArgs, res, req, contentType, cleanAsciiFilename, safeFilename, acceptRanges, onEmptyFailure } = options;
   const ff = spawn(getFfmpegPath(), ffArgs);
   let sentFirstByte = false;
   let clientClosed = false;
@@ -230,6 +345,9 @@ function spawnGuardedFfmpegStream(options: {
           res.setHeader('Content-Type', contentType);
           res.setHeader('Access-Control-Allow-Origin', '*');
           res.setHeader('X-Content-Type-Options', 'nosniff');
+          if (acceptRanges) {
+            res.setHeader('Accept-Ranges', acceptRanges);
+          }
         }
       }
     }
@@ -299,7 +417,7 @@ async function downloadToTempFile(
   headers: Record<string, string>,
   destPath: string,
   signal: AbortSignal
-): Promise<{ ok: boolean; status?: number }> {
+): Promise<{ ok: boolean; status?: number; isHls?: boolean; contentType?: string }> {
   let { response: upstreamRes } = await safeFetch(targetUrl, {
     headers,
     signal,
@@ -323,9 +441,13 @@ async function downloadToTempFile(
   }
 
   const ctype = (upstreamRes.headers.get('content-type') || '').toLowerCase();
+  if (ctype.includes('mpegurl') || ctype.includes('m3u8')) {
+    await upstreamRes.body.cancel().catch(() => {});
+    return { ok: true, status: upstreamRes.status, isHls: true, contentType: ctype };
+  }
   if (ctype.includes('text/html') || ctype.includes('application/json') || ctype.includes('text/plain')) {
     await upstreamRes.body.cancel().catch(() => {});
-    return { ok: false, status: 403 };
+    return { ok: false, status: 403, contentType: ctype };
   }
 
   const fileWriteStream = fs.createWriteStream(destPath);
@@ -337,7 +459,7 @@ async function downloadToTempFile(
     readable.pipe(fileWriteStream);
   });
 
-  return { ok: true, status: upstreamRes.status };
+  return { ok: true, status: upstreamRes.status, contentType: ctype };
 }
 
 const AUDIO_CACHE_TTL_MS = 4 * 60_000;
@@ -435,13 +557,58 @@ function serveRangedTempFile(options: {
   rs.pipe(res);
 }
 
+function buildAudioCacheKey(options: {
+  format: 'mp3';
+  bitrate: string;
+  mediaUrl: string;
+  audioFallbackUrl?: string;
+  title?: string;
+  artist?: string;
+}): string {
+  const t = sanitizeId3Metadata(options.title, 120);
+  const a = sanitizeId3Metadata(options.artist, 100);
+  return `${options.format}:${options.bitrate}:${t}:${a}:${options.mediaUrl}|${options.audioFallbackUrl || ''}`;
+}
+
+function buildAudioMetadataArgs(title?: string, artist?: string): string[] {
+  const cleanTitle = sanitizeId3Metadata(title, 120);
+  const cleanArtist = sanitizeId3Metadata(artist, 100);
+  const args = ['-map_metadata', '-1', '-metadata', 'album=WuKong-Vid'];
+  if (cleanTitle) args.push('-metadata', `title=${cleanTitle}`);
+  if (cleanArtist) args.push('-metadata', `artist=${cleanArtist}`);
+  return args;
+}
+
+function fileHasMp3Signature(filePath: string): boolean {
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(4);
+    const bytesRead = fs.readSync(fd, buf, 0, 4, 0);
+    if (bytesRead < 3) return false;
+    const isId3 = buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33;
+    const isMpegSync = buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0;
+    return isId3 || isMpegSync;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
 async function buildTranscodedAudioFile(options: {
   cacheKey: string;
   mediaUrl: string;
   audioFallbackUrl?: string;
   clientCookies?: string;
-  format: 'mp3' | 'm4a';
+  format: 'mp3';
   bitrate: string;
+  title?: string;
+  artist?: string;
 }): Promise<{ filePath: string; size: number; contentType: string } | { error: string; status: number }> {
   const existing = getCachedAudioEntry(options.cacheKey);
   if (existing) {
@@ -456,8 +623,8 @@ async function buildTranscodedAudioFile(options: {
   const work = (async (): Promise<
     { filePath: string; size: number; contentType: string } | { error: string; status: number }
   > => {
-    const outputTmp = tempManager.getTempFilePath(options.format);
-    const contentType = options.format === 'm4a' ? 'audio/mp4' : 'audio/mpeg';
+    const outputTmp = tempManager.getTempFilePath('mp3');
+    const contentType = 'audio/mpeg';
     const isVideoOnlyLike = (u: string) =>
       u.includes('/DASH_') || u.includes('bytestart=') || u.includes('mime_type=video');
 
@@ -466,6 +633,7 @@ async function buildTranscodedAudioFile(options: {
         ? [options.audioFallbackUrl, options.mediaUrl]
         : [options.mediaUrl, ...(options.audioFallbackUrl ? [options.audioFallbackUrl] : [])];
     const candidateUrls = Array.from(new Set(rawCandidates.filter(Boolean)));
+    const metadataArgs = buildAudioMetadataArgs(options.title, options.artist);
 
     let lastStatus = 502;
     let noAudioDetected = false;
@@ -479,9 +647,9 @@ async function buildTranscodedAudioFile(options: {
         const candidateParsed = new URL(candidateUrl);
         const candidateHeaders = buildUpstreamHeaders(candidateParsed, options.clientCookies);
         candidateHeaders['Accept-Encoding'] = 'identity';
-        const isHls = isHlsStreamUrl(candidateUrl);
+        let effectiveHls = isHlsStreamUrl(candidateUrl);
 
-        if (!isHls) {
+        if (!effectiveHls) {
           const dl = await downloadToTempFile(
             candidateUrl,
             candidateHeaders,
@@ -492,49 +660,88 @@ async function buildTranscodedAudioFile(options: {
             lastStatus = dl.status || 502;
             continue;
           }
+          if (dl.isHls) {
+            effectiveHls = true;
+          }
         }
 
-        const inputSource = isHls ? candidateUrl : inputTmp.filePath;
-        const extraInputArgs = isHls ? buildFfmpegHttpArgs(candidateParsed, options.clientCookies, true) : [];
-        const codecArgs =
-          options.format === 'm4a'
-            ? ['-c:a', 'aac', '-b:a', options.bitrate, '-ar', '44100', '-ac', '2', '-movflags', '+faststart']
-            : [
-                '-c:a', 'libmp3lame',
-                '-b:a', options.bitrate,
-                '-compression_level', '7',
-                '-ar', '44100',
-                '-ac', '2',
-                '-id3v2_version', '3',
-                '-write_xing', '1',
-              ];
+        const inputSource = effectiveHls ? candidateUrl : inputTmp.filePath;
+        const extraInputArgs = effectiveHls
+          ? ['-err_detect', 'ignore_err', ...buildFfmpegHttpArgs(candidateParsed, options.clientCookies, true)]
+          : ['-err_detect', 'ignore_err', '-analyzeduration', '8000000', '-probesize', '8000000', '-fflags', '+genpts+discardcorrupt'];
 
-        const ffConvert = await new Promise<{ code: number | null; stderr: string }>((resolve) => {
-          const args = [
-            '-nostdin',
-            '-y',
-            '-hide_banner',
-            '-loglevel', 'error',
-            '-threads', '0',
-            ...extraInputArgs,
-            '-i', inputSource,
-            '-vn', '-sn', '-dn',
-            '-map', '0:a:0',
-            ...codecArgs,
-            outputTmp.filePath,
-          ];
-          const proc = spawn(getFfmpegPath(), args);
-          let errOut = '';
-          proc.stderr.on('data', (d) => {
-            errOut += d.toString();
+        const audioProbe = !effectiveHls ? await probeAudioStreamLayout(inputTmp.filePath) : null;
+
+        const runFfmpegAudio = (codecArgs: string[]) =>
+          new Promise<{ code: number | null; stderr: string }>((resolve) => {
+            const args = [
+              '-nostdin',
+              '-y',
+              '-hide_banner',
+              '-loglevel', 'error',
+              '-threads', '0',
+              ...extraInputArgs,
+              '-i', inputSource,
+              '-vn', '-sn', '-dn',
+              '-map', '0:a:0',
+              ...metadataArgs,
+              ...codecArgs,
+              outputTmp.filePath,
+            ];
+            const proc = spawn(getFfmpegPath(), args);
+            let errOut = '';
+            proc.stderr.on('data', (d) => {
+              errOut += d.toString();
+            });
+            proc.on('close', (code) => resolve({ code, stderr: errOut }));
+            proc.on('error', (e) => resolve({ code: 1, stderr: e.message }));
           });
-          proc.on('close', (code) => resolve({ code, stderr: errOut }));
-          proc.on('error', (e) => resolve({ code: 1, stderr: e.message }));
-        });
+
+        // Fast lossless tag-remux if source is already MP3 and user wants 320k studio MP3
+        const canCopyMp3 =
+          !effectiveHls &&
+          options.bitrate === '320k' &&
+          fileHasMp3Signature(inputTmp.filePath);
+
+        if (canCopyMp3) {
+          const copyRes = await runFfmpegAudio([
+            '-c:a', 'copy',
+            '-id3v2_version', '3',
+            '-write_xing', '1',
+          ]);
+          if (copyRes.code === 0 && fs.existsSync(outputTmp.filePath) && fs.statSync(outputTmp.filePath).size > 0) {
+            succeeded = true;
+            break;
+          }
+          tempManager.safeDelete(outputTmp.filePath);
+        }
+
+        const buildMp3CodecArgs = (forcePan: boolean) => [
+          ...buildSafeAudioNormalizationArgs(audioProbe, forcePan),
+          '-c:a', 'libmp3lame',
+          '-b:a', options.bitrate,
+          '-compression_level', '4',
+          '-id3v2_version', '3',
+          '-write_xing', '1',
+        ];
+
+        let ffConvert = await runFfmpegAudio(buildMp3CodecArgs(false));
+
+        if (
+          (ffConvert.code !== 0 || !fs.existsSync(outputTmp.filePath) || fs.statSync(outputTmp.filePath).size === 0) &&
+          !needsManualChannelPan(audioProbe) &&
+          isAudioResamplerError(ffConvert.stderr)
+        ) {
+          tempManager.safeDelete(outputTmp.filePath);
+          ffConvert = await runFfmpegAudio(buildMp3CodecArgs(true));
+        }
 
         if (ffConvert.code === 0 && fs.existsSync(outputTmp.filePath) && fs.statSync(outputTmp.filePath).size > 0) {
           succeeded = true;
           break;
+        }
+        if (ffConvert.stderr) {
+          console.warn('MP3 conversion candidate stderr:', ffConvert.stderr.trim());
         }
         if (
           ffConvert.stderr.includes('does not contain any stream') ||
@@ -542,8 +749,8 @@ async function buildTranscodedAudioFile(options: {
         ) {
           noAudioDetected = true;
         }
-      } catch {
-        // Try next candidate
+      } catch (candErr: any) {
+        console.warn('MP3 conversion candidate error:', candErr?.message || candErr);
       } finally {
         clearTimeout(timeout);
         tempManager.safeDelete(inputTmp.filePath);
@@ -554,12 +761,12 @@ async function buildTranscodedAudioFile(options: {
       tempManager.safeDelete(outputTmp.filePath);
       if (noAudioDetected) {
         return {
-          error: `This video has no audio track to convert to ${options.format.toUpperCase()}.`,
+          error: 'This video has no audio track to convert to MP3.',
           status: 422,
         };
       }
       return {
-        error: `Unable to convert audio stream to ${options.format.toUpperCase()}. Please re-extract the link.`,
+        error: 'Unable to convert audio stream to MP3. Please re-extract the link.',
         status: lastStatus >= 400 ? lastStatus : 502,
       };
     }
@@ -593,19 +800,30 @@ async function transcodeAudioViaTempFallback(options: {
   req: Request;
   cleanAsciiFilename?: string;
   safeFilename?: string;
-  format: 'mp3' | 'm4a';
+  format: 'mp3';
   bitrate: string;
+  title?: string;
+  artist?: string;
 }) {
   const key =
     options.cacheKey ||
-    `${options.format}:${options.bitrate}:${options.mediaUrl}|${options.audioFallbackUrl || ''}`;
+    buildAudioCacheKey({
+      format: 'mp3',
+      bitrate: options.bitrate,
+      mediaUrl: options.mediaUrl,
+      audioFallbackUrl: options.audioFallbackUrl,
+      title: options.title,
+      artist: options.artist,
+    });
   const built = await buildTranscodedAudioFile({
     cacheKey: key,
     mediaUrl: options.mediaUrl,
     audioFallbackUrl: options.audioFallbackUrl,
     clientCookies: options.clientCookies,
-    format: options.format,
+    format: 'mp3',
     bitrate: options.bitrate,
+    title: options.title,
+    artist: options.artist,
   });
 
   if (options.req.destroyed || options.res.writableEnded) return;
@@ -647,8 +865,8 @@ async function transcodeVideoViaTempFallback(options: {
     cleanAsciiFilename,
     safeFilename,
   } = options;
-  const videoTmp = tempManager.getTempFilePath('mp4');
-  const audioTmp = tempManager.getTempFilePath('m4a');
+  const videoTmp = tempManager.getTempFilePath('media');
+  const audioTmp = tempManager.getTempFilePath('audio');
   const outputTmp = tempManager.getTempFilePath('mp4');
   const abortCtrl = new AbortController();
   const onReqClose = () => abortCtrl.abort();
@@ -658,7 +876,8 @@ async function transcodeVideoViaTempFallback(options: {
     const parsedVideoUrl = new URL(mediaUrl);
     const videoHeaders = buildUpstreamHeaders(parsedVideoUrl, clientCookies);
     videoHeaders['Accept-Encoding'] = 'identity';
-    const videoIsHls = isHlsStreamUrl(mediaUrl);
+    let videoIsHls = isHlsStreamUrl(mediaUrl);
+    let upstreamVideoContentType = '';
 
     if (!videoIsHls) {
       const dlV = await downloadToTempFile(mediaUrl, videoHeaders, videoTmp.filePath, abortCtrl.signal);
@@ -670,10 +889,12 @@ async function transcodeVideoViaTempFallback(options: {
         }
         return;
       }
+      if (dlV.isHls) videoIsHls = true;
+      upstreamVideoContentType = dlV.contentType || '';
     }
 
     let hasExternalAudio = false;
-    const audioIsHls = Boolean(audioUrl && isHlsStreamUrl(audioUrl));
+    let audioIsHls = Boolean(audioUrl && isHlsStreamUrl(audioUrl));
     if (audioUrl && audioUrl !== mediaUrl) {
       if (!audioIsHls) {
         const parsedAudioUrl = new URL(audioUrl);
@@ -682,6 +903,7 @@ async function transcodeVideoViaTempFallback(options: {
         const dlA = await downloadToTempFile(audioUrl, audioHeaders, audioTmp.filePath, abortCtrl.signal);
         if (dlA.ok) {
           hasExternalAudio = true;
+          if (dlA.isHls) audioIsHls = true;
         }
       } else {
         hasExternalAudio = true;
@@ -691,18 +913,32 @@ async function transcodeVideoViaTempFallback(options: {
     if (abortCtrl.signal.aborted || req.destroyed) return;
 
     const videoInput = videoIsHls ? mediaUrl : videoTmp.filePath;
-    const videoExtraArgs = videoIsHls ? buildFfmpegHttpArgs(parsedVideoUrl, clientCookies, true) : [];
+    const videoExtraArgs = videoIsHls
+      ? ['-err_detect', 'ignore_err', ...buildFfmpegHttpArgs(parsedVideoUrl, clientCookies, true)]
+      : ['-err_detect', 'ignore_err', '-fflags', '+genpts+discardcorrupt'];
     const audioExtraArgs =
       hasExternalAudio && audioUrl && audioIsHls
-        ? buildFfmpegHttpArgs(new URL(audioUrl), clientCookies, true)
-        : [];
+        ? ['-err_detect', 'ignore_err', ...buildFfmpegHttpArgs(new URL(audioUrl), clientCookies, true)]
+        : hasExternalAudio
+          ? ['-err_detect', 'ignore_err', '-fflags', '+genpts+discardcorrupt']
+          : [];
     const audioInput = hasExternalAudio && audioUrl ? (audioIsHls ? audioUrl : audioTmp.filePath) : null;
 
+    const localAudioProbeTarget = audioInput
+      ? (!audioIsHls ? audioTmp.filePath : null)
+      : (!videoIsHls ? videoTmp.filePath : null);
+    const audioProbe = localAudioProbeTarget ? await probeAudioStreamLayout(localAudioProbeTarget) : null;
+
+    const needsVideoTranscode =
+      /\.(webm|mov|mkv|avi|flv|ogv)(?:\?|$)/i.test(mediaUrl) ||
+      upstreamVideoContentType.includes('webm') ||
+      upstreamVideoContentType.includes('quicktime') ||
+      upstreamVideoContentType.includes('matroska');
     const needsScale = Boolean(scaleHeight && scaleHeight <= 720);
     const maxRate = scaleHeight && scaleHeight <= 360 ? '360k' : scaleHeight && scaleHeight <= 480 ? '620k' : '1300k';
     const bufSize = scaleHeight && scaleHeight <= 360 ? '720k' : scaleHeight && scaleHeight <= 480 ? '1240k' : '2600k';
 
-    const ffArgs: string[] = [
+    const buildVideoFfArgs = (forcePan: boolean): string[] => [
       '-nostdin',
       '-y',
       '-hide_banner',
@@ -737,9 +973,10 @@ async function transcodeVideoViaTempFallback(options: {
             '-bufsize',
             bufSize,
           ]
-        : videoIsHls
+        : videoIsHls || needsVideoTranscode
           ? ['-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'ultrafast', '-crf', '24']
           : ['-c:v', 'copy']),
+      ...buildSafeAudioNormalizationArgs(audioProbe, forcePan),
       '-c:a',
       'aac',
       '-b:a',
@@ -749,19 +986,36 @@ async function transcodeVideoViaTempFallback(options: {
       outputTmp.filePath,
     ];
 
-    const ffResult = await new Promise<{ code: number | null; stderr: string }>((resolve) => {
-      const proc = spawn(getFfmpegPath(), ffArgs);
-      let errOut = '';
-      proc.stderr.on('data', (d) => {
-        errOut += d.toString();
+    const runFfmpegVideo = (ffArgs: string[]) =>
+      new Promise<{ code: number | null; stderr: string }>((resolve) => {
+        const proc = spawn(getFfmpegPath(), ffArgs);
+        let errOut = '';
+        proc.stderr.on('data', (d) => {
+          errOut += d.toString();
+        });
+        proc.on('close', (code) => resolve({ code, stderr: errOut }));
+        proc.on('error', (e) => resolve({ code: 1, stderr: e.message }));
       });
-      proc.on('close', (code) => resolve({ code, stderr: errOut }));
-      proc.on('error', (e) => resolve({ code: 1, stderr: e.message }));
-    });
+
+    let ffResult = await runFfmpegVideo(buildVideoFfArgs(false));
+
+    if (abortCtrl.signal.aborted || req.destroyed) return;
+
+    if (
+      (ffResult.code !== 0 || !fs.existsSync(outputTmp.filePath)) &&
+      !needsManualChannelPan(audioProbe) &&
+      isAudioResamplerError(ffResult.stderr)
+    ) {
+      tempManager.safeDelete(outputTmp.filePath);
+      ffResult = await runFfmpegVideo(buildVideoFfArgs(true));
+    }
 
     if (abortCtrl.signal.aborted || req.destroyed) return;
 
     if (ffResult.code !== 0 || !fs.existsSync(outputTmp.filePath)) {
+      if (ffResult.stderr) {
+        console.warn('Video temp transcode stderr:', ffResult.stderr.trim());
+      }
       if (!res.headersSent) {
         res.status(502).json({ error: 'Unable to process video stream into MP4.' });
       }
@@ -857,7 +1111,7 @@ function spawnHlsToMp4Remux(
   });
 }
 
-async function startServer() {
+export async function createApp(options?: { skipFrontend?: boolean }) {
   const app = express();
   app.disable('x-powered-by');
   const rateLimiter = new RateLimiter();
@@ -1014,7 +1268,7 @@ async function startServer() {
       version: '1.4.0',
       supportedPlatforms: ['tiktok', 'instagram', 'facebook', 'twitter', 'reddit', 'vimeo', 'direct_media'],
       excludedPlatforms: ['youtube'],
-      supportedQualities: ['2160p', '1440p', '1080p', '720p', '480p', '360p', 'mp3_320k', 'mp3_192k', 'mp3_128k', 'm4a_256k'],
+      supportedQualities: ['2160p', '1440p', '1080p', '720p', '480p', '360p', 'mp3_320k', 'mp3_192k', 'mp3_128k'],
       mcpEndpoint: `${origin}/mcp`,
       agentDocs: {
         llmsTxt: `${origin}/llms.txt`,
@@ -1066,12 +1320,20 @@ async function startServer() {
       const origin = resolvePublicOrigin(req);
       const preferred = typeof preferred_quality === 'string' ? preferred_quality : '1080p';
       const meta = result.data;
-      const quickLinks = buildQuickLinksMap(origin, url, meta.title, meta.qualities, preferred);
+      const quickLinks = buildQuickLinksMap(
+        origin,
+        url,
+        meta.title,
+        meta.qualities,
+        preferred,
+        'all',
+        meta.author?.name
+      );
       const enrichedQualities = meta.qualities.map((q) => ({
         ...q,
-        ...buildQualityDownloadLinks(origin, meta.title, q),
+        ...buildQualityDownloadLinks(origin, meta.title, q, meta.author?.name),
       }));
-      const recommended = selectRecommendedQuality(meta.qualities, preferred);
+      const recommended = selectRecommendedQuality(meta.qualities, preferred) || meta.qualities[0];
 
       res.json({
         ...meta,
@@ -1080,7 +1342,7 @@ async function startServer() {
         recommended: recommended
           ? {
               ...recommended,
-              ...buildQualityDownloadLinks(origin, meta.title, recommended),
+              ...buildQualityDownloadLinks(origin, meta.title, recommended, meta.author?.name),
             }
           : undefined,
         qualities: enrichedQualities,
@@ -1126,7 +1388,15 @@ async function startServer() {
             return { url: cleanUrl, success: false, error: extracted.error || 'Extraction failed' };
           }
           const meta = extracted.data;
-          const quickLinks = buildQuickLinksMap(origin, cleanUrl, meta.title, meta.qualities, preferred, formatFilter);
+          const quickLinks = buildQuickLinksMap(
+            origin,
+            cleanUrl,
+            meta.title,
+            meta.qualities,
+            preferred,
+            formatFilter,
+            meta.author?.name
+          );
           const rec = selectRecommendedQuality(meta.qualities, preferred);
           return {
             url: cleanUrl,
@@ -1136,7 +1406,12 @@ async function startServer() {
             durationFormatted: meta.durationFormatted,
             quickLinks,
             recommended: rec
-              ? { id: rec.id, label: rec.label, format: rec.format, ...buildQualityDownloadLinks(origin, meta.title, rec) }
+              ? {
+                  id: rec.id,
+                  label: rec.label,
+                  format: rec.format,
+                  ...buildQualityDownloadLinks(origin, meta.title, rec, meta.author?.name),
+                }
               : undefined,
             qualitiesCount: meta.qualities.length,
           };
@@ -1180,12 +1455,14 @@ async function startServer() {
         undefined;
       const parsedMediaUrl = new URL(mediaUrl);
 
-      // If format is MP3 or M4A, serve cached seekable audio with Content-Length + 206 Range support for <audio> preview
-      if (format === 'mp3' || format === 'm4a') {
+      // If format is MP3, serve cached seekable audio OR fast-start progressive HLS MP3 stream
+      if (format === 'mp3') {
         const previewBitrate = sanitizeAudioBitrate(
           req.query.bitrate as string | undefined,
-          format === 'm4a' ? '256k' : '320k'
+          '320k'
         );
+        const cleanTitle = sanitizeId3Metadata(req.query.title as string | undefined, 120);
+        const cleanArtist = sanitizeId3Metadata(req.query.artist as string | undefined, 100);
 
         let validAudioFallback: string | undefined;
         if (audioUrl && audioUrl !== mediaUrl) {
@@ -1195,14 +1472,105 @@ async function startServer() {
           }
         }
 
-        const audioCacheKey = `${format}:${previewBitrate}:${mediaUrl}|${validAudioFallback || ''}`;
+        const audioCacheKey = buildAudioCacheKey({
+          format: 'mp3',
+          bitrate: previewBitrate,
+          mediaUrl,
+          audioFallbackUrl: validAudioFallback,
+          title: cleanTitle,
+          artist: cleanArtist,
+        });
+
+        const cachedAudio = getCachedAudioEntry(audioCacheKey);
+        if (cachedAudio) {
+          serveRangedTempFile({
+            req,
+            res,
+            filePath: cachedAudio.filePath,
+            size: cachedAudio.size,
+            contentType: cachedAudio.contentType,
+          });
+          return;
+        }
+
+        const isVideoOnlyMedia =
+          mediaUrl.includes('/DASH_') || mediaUrl.includes('bytestart=') || mediaUrl.includes('mime_type=video');
+        const primaryAudioSource =
+          validAudioFallback && isVideoOnlyMedia ? validAudioFallback : mediaUrl;
+        const sourceIsHls = isHlsStreamUrl(primaryAudioSource);
+        const rangeHdr = req.headers.range || '';
+        const isOpenPlaybackRequest =
+          !rangeHdr || /^bytes=0-\s*$/i.test(rangeHdr.trim());
+
+        if (sourceIsHls && !audioBuildInFlight.has(audioCacheKey) && isOpenPlaybackRequest) {
+          const upstreamHdrs = buildUpstreamHeaders(new URL(primaryAudioSource), clientCookies);
+          upstreamHdrs['Accept-Encoding'] = 'identity';
+          const httpArgs = buildFfmpegHttpArgs(new URL(primaryAudioSource), clientCookies, true);
+          const metaArgs = buildAudioMetadataArgs(cleanTitle, cleanArtist);
+          const ffArgs = [
+            '-hide_banner',
+            '-loglevel', 'error',
+            '-threads', '0',
+            '-err_detect', 'ignore_err',
+            ...httpArgs,
+            '-i', primaryAudioSource,
+            '-vn', '-sn', '-dn',
+            '-map', '0:a:0',
+            ...metaArgs,
+            ...buildSafeAudioNormalizationArgs(null, false),
+            '-c:a', 'libmp3lame',
+            '-b:a', previewBitrate,
+            '-compression_level', '4',
+            '-id3v2_version', '3',
+            '-write_xing', '0',
+            '-f', 'mp3',
+            'pipe:1',
+          ];
+
+          spawnGuardedFfmpegStream({
+            ffArgs,
+            res,
+            req,
+            contentType: 'audio/mpeg',
+            acceptRanges: 'none',
+            onEmptyFailure: async (stderrLog) => {
+              const noAudioOnly =
+                !validAudioFallback &&
+                (stderrLog.includes('does not contain any stream') ||
+                  stderrLog.includes('matches no streams'));
+              if (noAudioOnly) {
+                if (!res.headersSent) {
+                  res.status(422).json({ error: 'This video has no audio track to convert to MP3.' });
+                }
+                return;
+              }
+              await transcodeAudioViaTempFallback({
+                cacheKey: audioCacheKey,
+                mediaUrl,
+                audioFallbackUrl: validAudioFallback,
+                upstreamHeaders: upstreamHdrs,
+                clientCookies,
+                res,
+                req,
+                format: 'mp3',
+                bitrate: previewBitrate,
+                title: cleanTitle,
+                artist: cleanArtist,
+              });
+            },
+          });
+          return;
+        }
+
         const built = await buildTranscodedAudioFile({
           cacheKey: audioCacheKey,
           mediaUrl,
           audioFallbackUrl: validAudioFallback,
           clientCookies,
-          format,
+          format: 'mp3',
           bitrate: previewBitrate,
+          title: cleanTitle,
+          artist: cleanArtist,
         });
 
         if (req.destroyed || res.writableEnded) return;
@@ -1236,13 +1604,16 @@ async function startServer() {
         const ffArgs = [
           '-hide_banner',
           '-loglevel', 'error',
+          '-err_detect', 'ignore_err',
           ...videoHttpArgs,
           '-i', mediaUrl,
+          '-err_detect', 'ignore_err',
           ...audioHttpArgs,
           '-i', audioUrl,
           '-map', '0:v:0',
           '-map', '1:a:0?',
           '-c:v', 'copy',
+          ...buildSafeAudioNormalizationArgs(null, false),
           '-c:a', 'aac',
           '-b:a', '192k',
           '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
@@ -1373,6 +1744,8 @@ async function startServer() {
     rawBitrate?: string;
     rawScaleHeight?: string;
     fileSizeBytes?: string;
+    rawTitle?: string;
+    rawArtist?: string;
   }) => {
     const {
       req,
@@ -1384,13 +1757,12 @@ async function startServer() {
       rawBitrate,
       rawScaleHeight,
       fileSizeBytes = '',
+      rawTitle,
+      rawArtist,
     } = options;
     try {
       const format = sanitizeMediaFormat(rawFormat);
-      const bitrate = sanitizeAudioBitrate(
-        rawBitrate,
-        format === 'm4a' ? '256k' : '320k'
-      );
+      const bitrate = sanitizeAudioBitrate(rawBitrate, '320k');
       const scaleHeight = sanitizeVideoHeight(rawScaleHeight);
 
       if (!mediaUrl) {
@@ -1416,7 +1788,11 @@ async function startServer() {
       }
 
       const safeFilename = sanitizeFilename(rawFilename, format);
-      const cleanAsciiFilename = safeFilename.replace(/[^a-zA-Z0-9._-]/g, '_');
+      const cleanAsciiFilename =
+        safeFilename
+          .replace(/[^a-zA-Z0-9 ._()[\]-]/g, '_')
+          .replace(/\s+/g, ' ')
+          .trim() || `wukong_vid_media.${format}`;
       const parsedUrl = new URL(mediaUrl);
       const clientCookies =
         (req.headers['x-cookies'] as string) ||
@@ -1426,9 +1802,14 @@ async function startServer() {
       const upstreamHeaders = buildUpstreamHeaders(parsedUrl, clientCookies);
       upstreamHeaders['Accept-Encoding'] = 'identity';
 
-      // 1. Audio Download: MP3 (320k/192k/128k) OR M4A AAC (256k)
-      if (format === 'mp3' || format === 'm4a') {
+      // 1. Audio Download: MP3 (320k / 192k / 128k)
+      if (format === 'mp3') {
         const isHls = isHlsStreamUrl(mediaUrl);
+        const explicitTitle = sanitizeId3Metadata(rawTitle, 120);
+        const cleanArtist = sanitizeId3Metadata(rawArtist, 100);
+        const id3Title =
+          explicitTitle ||
+          sanitizeId3Metadata(rawFilename.replace(/\.[a-z0-9]+$/i, '').replace(/[_-]+/g, ' '), 120);
 
         let validAudioFallback: string | undefined;
         if (audioUrl && audioUrl !== mediaUrl) {
@@ -1438,7 +1819,14 @@ async function startServer() {
           }
         }
 
-        const audioCacheKey = `${format}:${bitrate}:${mediaUrl}|${validAudioFallback || ''}`;
+        const audioCacheKey = buildAudioCacheKey({
+          format: 'mp3',
+          bitrate,
+          mediaUrl,
+          audioFallbackUrl: validAudioFallback,
+          title: explicitTitle,
+          artist: cleanArtist,
+        });
         const cachedAudio = getCachedAudioEntry(audioCacheKey);
         if (cachedAudio) {
           serveRangedTempFile({
@@ -1454,17 +1842,29 @@ async function startServer() {
         }
 
         const looksDirectMp3 =
-          format === 'mp3' &&
           bitrate === '320k' &&
           !isHls &&
+          !explicitTitle &&
+          !cleanArtist &&
           parsedUrl.pathname.toLowerCase().endsWith('.mp3');
 
         if (looksDirectMp3) {
           try {
-            const { response: directAudioRes } = await safeFetch(mediaUrl, {
+            let { response: directAudioRes } = await safeFetch(mediaUrl, {
               headers: upstreamHeaders,
               signal: AbortSignal.timeout(8000),
             });
+            if (directAudioRes.status === 401 || directAudioRes.status === 403) {
+              await directAudioRes.body?.cancel().catch(() => {});
+              const retryRes = await safeFetch(mediaUrl, {
+                headers: {
+                  'User-Agent': upstreamHeaders['User-Agent'],
+                  Accept: '*/*',
+                },
+                signal: AbortSignal.timeout(8000),
+              });
+              directAudioRes = retryRes.response;
+            }
             const directType = (directAudioRes.headers.get('content-type') || '').toLowerCase();
             const lenNum = parseInt(directAudioRes.headers.get('content-length') || '0', 10);
             if (
@@ -1524,8 +1924,10 @@ async function startServer() {
             mediaUrl,
             audioFallbackUrl: validAudioFallback,
             clientCookies,
-            format,
+            format: 'mp3',
             bitrate,
+            title: id3Title,
+            artist: cleanArtist,
           });
           if (req.destroyed || res.writableEnded) return;
           if ('error' in built) {
@@ -1548,49 +1950,32 @@ async function startServer() {
 
         const pipePrimaryParsed = new URL(pipePrimaryUrl);
         const httpArgs = buildFfmpegHttpArgs(pipePrimaryParsed, clientCookies, pipeIsHls);
-        const ffArgs =
-          format === 'm4a'
-            ? [
-                '-hide_banner',
-                '-loglevel', 'error',
-                '-threads', '0',
-                ...httpArgs,
-                '-i', pipePrimaryUrl,
-                '-vn', '-sn', '-dn',
-                '-map', '0:a:0',
-                '-c:a', 'aac',
-                '-b:a', bitrate,
-                '-ar', '44100',
-                '-ac', '2',
-                '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
-                '-frag_duration', '500000',
-                '-f', 'mp4',
-                'pipe:1',
-              ]
-            : [
-                '-hide_banner',
-                '-loglevel', 'error',
-                '-threads', '0',
-                ...httpArgs,
-                '-i', pipePrimaryUrl,
-                '-vn', '-sn', '-dn',
-                '-map', '0:a:0',
-                '-c:a', 'libmp3lame',
-                '-b:a', bitrate,
-                '-compression_level', '7',
-                '-ar', '44100',
-                '-ac', '2',
-                '-id3v2_version', '3',
-                '-write_xing', '1',
-                '-f', 'mp3',
-                'pipe:1',
-              ];
+        const pipeMetaArgs = buildAudioMetadataArgs(id3Title, cleanArtist);
+        const ffArgs = [
+          '-hide_banner',
+          '-loglevel', 'error',
+          '-threads', '0',
+          '-err_detect', 'ignore_err',
+          ...httpArgs,
+          '-i', pipePrimaryUrl,
+          '-vn', '-sn', '-dn',
+          '-map', '0:a:0',
+          ...pipeMetaArgs,
+          ...buildSafeAudioNormalizationArgs(null, false),
+          '-c:a', 'libmp3lame',
+          '-b:a', bitrate,
+          '-compression_level', '4',
+          '-id3v2_version', '3',
+          '-write_xing', '0',
+          '-f', 'mp3',
+          'pipe:1',
+        ];
 
         spawnGuardedFfmpegStream({
           ffArgs,
           res,
           req,
-          contentType: format === 'm4a' ? 'audio/mp4' : 'audio/mpeg',
+          contentType: 'audio/mpeg',
           cleanAsciiFilename,
           safeFilename,
           onEmptyFailure: async (stderrLog) => {
@@ -1600,7 +1985,7 @@ async function startServer() {
                 stderrLog.includes('matches no streams'));
             if (noAudioOnly) {
               if (!res.headersSent) {
-                res.status(422).json({ error: `This video has no audio track to convert to ${format.toUpperCase()}.` });
+                res.status(422).json({ error: 'This video has no audio track to convert to MP3.' });
               }
               return;
             }
@@ -1614,8 +1999,10 @@ async function startServer() {
               req,
               cleanAsciiFilename,
               safeFilename,
-              format,
+              format: 'mp3',
               bitrate,
+              title: id3Title,
+              artist: cleanArtist,
             });
           },
         });
@@ -1654,13 +2041,16 @@ async function startServer() {
         const ffArgs = [
           '-hide_banner',
           '-loglevel', 'error',
+          '-err_detect', 'ignore_err',
           ...videoHttpArgs,
           '-i', mediaUrl,
+          '-err_detect', 'ignore_err',
           ...audioHttpArgs,
           '-i', audioUrl,
           '-map', '0:v:0',
           '-map', '1:a:0?',
           ...scaleArgs,
+          ...buildSafeAudioNormalizationArgs(null, false),
           '-c:a', 'aac',
           '-b:a', scaleHeight && scaleHeight <= 360 ? '96k' : scaleHeight && scaleHeight <= 480 ? '128k' : '192k',
           '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
@@ -1701,6 +2091,7 @@ async function startServer() {
           '-hide_banner',
           '-loglevel', 'error',
           '-threads', '0',
+          '-err_detect', 'ignore_err',
           ...httpArgs,
           '-i', mediaUrl,
           '-map', '0:v:0',
@@ -1715,6 +2106,7 @@ async function startServer() {
           '-crf', scaleHeight <= 360 ? '30' : scaleHeight <= 480 ? '28' : '26',
           '-maxrate', maxRate,
           '-bufsize', bufSize,
+          ...buildSafeAudioNormalizationArgs(null, false),
           '-c:a', 'aac',
           '-b:a', scaleHeight <= 360 ? '96k' : scaleHeight <= 480 ? '128k' : '160k',
           '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
@@ -1819,7 +2211,27 @@ async function startServer() {
         return;
       }
 
-      const contentType = format === 'webm' ? 'video/webm' : 'video/mp4';
+      const needsMp4ContainerTranscode =
+        upstreamContentType.includes('webm') ||
+        upstreamContentType.includes('quicktime') ||
+        upstreamContentType.includes('matroska') ||
+        /\.(webm|mov|mkv|avi|flv|ogv)(?:\?|$)/i.test(parsedUrl.pathname);
+
+      if (needsMp4ContainerTranscode) {
+        await remoteRes.body?.cancel().catch(() => {});
+        await transcodeVideoViaTempFallback({
+          mediaUrl,
+          scaleHeight,
+          clientCookies,
+          res,
+          req,
+          cleanAsciiFilename,
+          safeFilename,
+        });
+        return;
+      }
+
+      const contentType = 'video/mp4';
       const contentLength = remoteRes.headers.get('content-length');
 
       sendAttachmentHeaders(res, contentType, cleanAsciiFilename, safeFilename);
@@ -1852,7 +2264,7 @@ async function startServer() {
     }
   };
 
-  // Secure download streaming endpoint (multi-resolution MP4 + multi-bitrate MP3/M4A + safeFetch SSRF redirect guard)
+  // Secure download streaming endpoint (multi-resolution MP4 + multi-bitrate MP3 + safeFetch SSRF redirect guard)
   app.get('/api/download', async (req: Request, res: Response) => {
     await streamMediaDownload({
       req,
@@ -1864,6 +2276,8 @@ async function startServer() {
       rawBitrate: req.query.bitrate as string | undefined,
       rawScaleHeight: req.query.scaleHeight as string | undefined,
       fileSizeBytes: (req.query.fileSizeBytes as string) || '',
+      rawTitle: req.query.title as string | undefined,
+      rawArtist: req.query.artist as string | undefined,
     });
   });
 
@@ -1876,6 +2290,17 @@ async function startServer() {
 
       if (!targetUrl) {
         res.status(400).json({ error: 'Missing required url query parameter.' });
+        return;
+      }
+
+      const qLower = quality.toLowerCase();
+      if (
+        qLower === 'm4a' ||
+        qLower.startsWith('m4a_') ||
+        qLower === 'webm' ||
+        qLower.startsWith('webm_')
+      ) {
+        res.status(400).json({ error: 'Unsupported format requested. Only MP4 and MP3 downloads are supported.' });
         return;
       }
 
@@ -1902,26 +2327,18 @@ async function startServer() {
       const meta = extracted.data;
       const chosen = selectRecommendedQuality(meta.qualities, quality) || meta.qualities[0];
       const baseFilename = customFilename || meta.title || 'wukong_vid_media';
-      const qLower = quality.toLowerCase();
-      const requestedAudioFmt =
-        qLower === 'm4a' || qLower.startsWith('m4a_')
-          ? 'm4a'
-          : qLower === 'mp3' || qLower.startsWith('mp3_')
-            ? 'mp3'
-            : undefined;
+      const requestedAudioFmt = qLower === 'mp3' || qLower.startsWith('mp3_') ? 'mp3' : undefined;
       const requestedAudioBitrate =
         qLower === 'mp3_192k'
           ? '192k'
           : qLower === 'mp3_128k'
             ? '128k'
-            : qLower === 'm4a_256k'
-              ? '256k'
-              : requestedAudioFmt === 'mp3'
-                ? '320k'
-                : undefined;
+            : requestedAudioFmt === 'mp3'
+              ? '320k'
+              : undefined;
 
-      if (requestedAudioFmt && chosen.format !== 'mp3' && chosen.format !== 'm4a' && chosen.hasAudio === false) {
-        res.status(422).json({ error: `This video has no audio track to convert to ${requestedAudioFmt.toUpperCase()}.` });
+      if (requestedAudioFmt && chosen.format !== 'mp3' && chosen.hasAudio === false) {
+        res.status(422).json({ error: 'This video has no audio track to convert to MP3.' });
         return;
       }
 
@@ -1948,6 +2365,8 @@ async function startServer() {
         rawBitrate: requestedAudioBitrate || (chosen.bitrateKbps ? `${chosen.bitrateKbps}k` : undefined),
         rawScaleHeight: effectiveScaleHeight,
         fileSizeBytes: chosen.fileSizeBytes ? String(chosen.fileSizeBytes) : '',
+        rawTitle: meta.title,
+        rawArtist: meta.author?.name,
       });
     } catch (err: any) {
       console.error('Quick download error:', err);
@@ -2017,7 +2436,8 @@ async function startServer() {
 
   // Live Security Penetration & Policy Verification Suite (14 real checks)
   app.get('/api/test-security', async (req: Request, res: Response) => {
-    const baseUrl = `http://127.0.0.1:${PORT}`;
+    const localPort = req.socket?.localPort || PORT;
+    const baseUrl = `http://127.0.0.1:${localPort}`;
     const checks: Array<{
       id: string;
       name: string;
@@ -2140,22 +2560,26 @@ async function startServer() {
       details: `Sanitized output: ${badName}`,
     });
 
-    // 9. Strict Allowlists for Format, Bitrate & ScaleHeight
+    // 9. Strict Allowlists for Format (MP4 & MP3 only), Bitrate & ScaleHeight
     const allowlistOk =
       sanitizeMediaFormat('exe') === null &&
       sanitizeMediaFormat('html') === null &&
+      sanitizeMediaFormat('m4a') === null &&
+      sanitizeMediaFormat('webm') === null &&
+      sanitizeMediaFormat('mp4') === 'mp4' &&
       sanitizeMediaFormat('mp3') === 'mp3' &&
-      sanitizeMediaFormat('m4a') === 'm4a' &&
       sanitizeAudioBitrate('9999k') === '320k' &&
+      sanitizeAudioBitrate('256k') === '320k' &&
+      sanitizeAudioBitrate('192k') === '192k' &&
       sanitizeAudioBitrate('128k') === '128k' &&
       sanitizeVideoHeight('9999') === undefined &&
       sanitizeVideoHeight('480') === 480;
     checks.push({
       id: 'sec_allowlists',
-      name: 'Parameter Allowlists: Container, Bitrate & Resolution',
+      name: 'Parameter Allowlists: MP4/MP3 Container, Bitrate & Resolution',
       category: 'Input Validation',
       passed: allowlistOk,
-      details: 'Rejected exe/html containers, 9999k bitrate, 9999px height',
+      details: 'Enforced MP4 & MP3 only; rejected m4a, webm, exe, html, 256k/9999k bitrate, 9999px height',
     });
 
     // 10. FFmpeg Argument & Protocol Injection Guard
@@ -2186,7 +2610,7 @@ async function startServer() {
     let redirectBlocked = false;
     let redirectDetail = '';
     const trapServer = http.createServer((_req, trapRes) => {
-      trapRes.writeHead(302, { Location: `http://127.0.0.1:${PORT}/api/health` });
+      trapRes.writeHead(302, { Location: `${baseUrl}/api/health` });
       trapRes.end();
     });
     try {
@@ -2405,7 +2829,8 @@ async function startServer() {
 
   // Live End-to-End Multi-Quality Download Verification Suite (30 real checks)
   app.get('/api/test-downloads', async (req: Request, res: Response) => {
-    const baseUrl = `http://127.0.0.1:${PORT}`;
+    const localPort = req.socket?.localPort || PORT;
+    const baseUrl = `http://127.0.0.1:${localPort}`;
 
     type DownloadCheckResult = {
       id: string;
@@ -2420,18 +2845,33 @@ async function startServer() {
 
     const probeDownloadBytes = async (
       streamUrl: string,
-      format: 'mp4' | 'mp3' | 'm4a',
+      format: 'mp4' | 'mp3',
       audioUrl?: string,
       timeoutMs = 25000,
       abortEarly = false,
       bitrate?: string,
       scaleHeight?: number
-    ): Promise<{ ok: boolean; contentType: string; bytesRead: number; headerHex: string; error?: string }> => {
+    ): Promise<{ ok: boolean; contentType: string; bytesRead: number; headerHex: string; validMagic: boolean; error?: string }> => {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       let bytesRead = 0;
       let contentType = '';
       let firstBytes: Uint8Array | null = null;
+      const checkMagic = (bytes: Uint8Array | null): boolean => {
+        if (!bytes || bytes.length < 4) return false;
+        if (format === 'mp3') {
+          const isId3 = bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33;
+          const isMpeg = bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0;
+          return isId3 || isMpeg;
+        }
+        return (
+          bytes.length >= 8 &&
+          bytes[4] === 0x66 &&
+          bytes[5] === 0x74 &&
+          bytes[6] === 0x79 &&
+          bytes[7] === 0x70
+        );
+      };
       try {
         const audioParam = audioUrl ? `&audioUrl=${encodeURIComponent(audioUrl)}` : '';
         const bitrateParam = bitrate ? `&bitrate=${encodeURIComponent(bitrate)}` : '';
@@ -2444,6 +2884,7 @@ async function startServer() {
             contentType: dlRes.headers.get('content-type') || '',
             bytesRead: 0,
             headerHex: '',
+            validMagic: false,
             error: `HTTP ${dlRes.status}`,
           };
         }
@@ -2470,22 +2911,33 @@ async function startServer() {
               .map((b) => b.toString(16).padStart(2, '0'))
               .join(' ')
           : '';
+        const validMagic = checkMagic(firstBytes);
 
         return {
-          ok: bytesRead > 0,
+          ok: bytesRead > 0 && (abortEarly || validMagic),
           contentType,
           bytesRead,
           headerHex,
+          validMagic,
+          error: !abortEarly && bytesRead > 0 && !validMagic ? `Invalid ${format.toUpperCase()} header (${headerHex})` : undefined,
         };
       } catch (err: any) {
         if (bytesRead > 0 && err?.name === 'AbortError') {
-          return { ok: true, contentType, bytesRead, headerHex: '' };
+          const validMagic = checkMagic(firstBytes);
+          return {
+            ok: abortEarly || validMagic,
+            contentType,
+            bytesRead,
+            headerHex: '',
+            validMagic,
+          };
         }
         return {
           ok: false,
           contentType,
           bytesRead,
           headerHex: '',
+          validMagic: false,
           error: err?.message || 'Stream error',
         };
       } finally {
@@ -2498,7 +2950,7 @@ async function startServer() {
       name: string,
       platform: string,
       targetUrl: string,
-      format: 'mp4' | 'mp3' | 'm4a' = 'mp4',
+      format: 'mp4' | 'mp3' = 'mp4',
       warnOnAuthWall = false,
       bitrate?: string,
       scaleHeight?: number
@@ -2524,6 +2976,22 @@ async function startServer() {
             details: isAuthWall
               ? `Adapter ready; upstream blocked cloud IP / requires user session (${errMsg})`
               : errMsg,
+          };
+        }
+
+        const hasDisallowedFormat = extracted.data.qualities.some(
+          (q) => q.format !== 'mp4' && q.format !== 'mp3'
+        );
+        if (hasDisallowedFormat) {
+          return {
+            id,
+            name,
+            platform,
+            status: 'fail',
+            latencyMs: Math.round(performance.now() - start),
+            bytesVerified: 0,
+            qualitiesFound: extracted.data.qualities.map((q) => q.resolution),
+            details: 'Disallowed non-MP4/MP3 quality option emitted.',
           };
         }
 
@@ -2617,7 +3085,7 @@ async function startServer() {
       () => runExtractAndDownloadTest('mp4_16', 'MP4 #16 · Compact 480p Scaled Transcode', '480p SD MP4', 'https://www.w3schools.com/html/mov_bbb.mp4', 'mp4', false, undefined, 480),
       () => runExtractAndDownloadTest('mp4_17', 'MP4 #17 · Data Saver 360p Scaled MP4', '360p Mobile', 'https://www.w3schools.com/html/mov_bbb.mp4', 'mp4', false, undefined, 360),
 
-      // Audio Checks (MP3 320k/192k/128k + M4A 256k AAC + HLS)
+      // Audio Checks (MP3 320k / 192k / 128k across Social, HLS & Direct)
       () => runExtractAndDownloadTest('mp3_01', 'MP3 #1 · TikTok Sound 320k (@scout2015)', 'TikTok MP3', 'https://www.tiktok.com/@scout2015/video/6718335390845095173', 'mp3'),
       () => runExtractAndDownloadTest('mp3_02', 'MP3 #2 · TikTok Sound 320k (@tiktok #1)', 'TikTok MP3', 'https://www.tiktok.com/@tiktok/video/7106594312292453675', 'mp3'),
       () => runExtractAndDownloadTest('mp3_03', 'MP3 #3 · TikTok Mobile Sound 320k', 'TikTok MP3', 'https://m.tiktok.com/v/6718335390845095173.html', 'mp3'),
@@ -2630,8 +3098,8 @@ async function startServer() {
       () => runExtractAndDownloadTest('mp3_10', 'MP3 #10 · Direct MP4 -> MP3 320k', 'Direct MP3', 'https://www.w3schools.com/html/mov_bbb.mp4', 'mp3'),
       () => runExtractAndDownloadTest('mp3_11', 'MP3 #11 · Balanced 192kbps MP3 Audio', 'MP3 192k', 'https://www.w3schools.com/html/mov_bbb.mp4', 'mp3', false, '192k'),
       () => runExtractAndDownloadTest('mp3_12', 'MP3 #12 · Compact 128kbps MP3 Audio', 'MP3 128k', 'https://www.w3schools.com/html/mov_bbb.mp4', 'mp3', false, '128k'),
-      () => runExtractAndDownloadTest('m4a_13', 'M4A #13 · High-Efficiency 256kbps AAC', 'M4A 256k', 'https://www.w3schools.com/html/mov_bbb.mp4', 'm4a', false, '256k'),
-      () => runExtractAndDownloadTest('m4a_14', 'M4A #14 · HLS .m3u8 -> M4A 256k AAC', 'HLS M4A', 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8', 'm4a', false, '256k'),
+      () => runExtractAndDownloadTest('mp3_13', 'MP3 #13 · HLS .m3u8 -> MP3 192k', 'HLS MP3 192k', 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8', 'mp3', false, '192k'),
+      () => runExtractAndDownloadTest('mp3_14', 'MP3 #14 · Generic Web Video -> MP3 320k', 'Web MP3', 'https://www.w3schools.com/html/html5_video.asp', 'mp3', false, '320k'),
 
       // Stream Cancellation Control Check
       async (): Promise<DownloadCheckResult> => {
@@ -2684,45 +3152,83 @@ async function startServer() {
   // Crawl-ready SSR HTML Injection + Vite / Production SPA Fallback
   const seoRoutePaths = ['/', ...SEO_PAGES.map((p) => p.path)];
 
-  if (process.env.NODE_ENV !== 'production') {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
+  if (!options?.skipFrontend) {
+    const isBundledCjs =
+      typeof __filename === 'string' && __filename.endsWith('.cjs');
+    const useViteDev = !isBundledCjs && process.env.NODE_ENV !== 'production';
 
-    app.get(seoRoutePaths, async (req: Request, res: Response, next) => {
-      try {
+    if (useViteDev) {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+
+      app.get(seoRoutePaths, async (req: Request, res: Response, next) => {
+        try {
+          const origin = resolvePublicOrigin(req);
+          const normPath = normalizeSeoPath(req.path);
+          const seoPage = getSeoPageByPath(normPath) ?? null;
+          const rawTemplate = fs.readFileSync(path.join(process.cwd(), 'index.html'), 'utf-8');
+          const injected = injectSeoIntoHtmlTemplate(rawTemplate, seoPage, origin);
+          const transformed = await vite.transformIndexHtml(req.originalUrl, injected);
+          res.status(200).set({ 'Content-Type': 'text/html; charset=utf-8' }).end(transformed);
+        } catch (err) {
+          next(err);
+        }
+      });
+
+      app.use(vite.middlewares);
+    } else {
+      const distCandidates = [
+        path.join(process.cwd(), 'dist'),
+        typeof __dirname === 'string' ? __dirname : '',
+      ].filter((dir) => Boolean(dir) && fs.existsSync(path.join(dir, 'index.html')));
+      const distPath = distCandidates[0] || path.join(process.cwd(), 'dist');
+      const cachedDistTemplate = fs.readFileSync(path.join(distPath, 'index.html'), 'utf-8');
+      app.use(express.static(distPath, { index: false }));
+      app.get('*', (req: Request, res: Response) => {
         const origin = resolvePublicOrigin(req);
         const normPath = normalizeSeoPath(req.path);
         const seoPage = getSeoPageByPath(normPath) ?? null;
-        const rawTemplate = fs.readFileSync(path.join(process.cwd(), 'index.html'), 'utf-8');
-        const injected = injectSeoIntoHtmlTemplate(rawTemplate, seoPage, origin);
-        const transformed = await vite.transformIndexHtml(req.originalUrl, injected);
-        res.status(200).set({ 'Content-Type': 'text/html; charset=utf-8' }).end(transformed);
-      } catch (err) {
-        next(err);
-      }
-    });
-
-    app.use(vite.middlewares);
-  } else {
-    const distPath = path.join(process.cwd(), 'dist');
-    const cachedDistTemplate = fs.readFileSync(path.join(distPath, 'index.html'), 'utf-8');
-    app.use(express.static(distPath, { index: false }));
-    app.get('*', (req: Request, res: Response) => {
-      const origin = resolvePublicOrigin(req);
-      const normPath = normalizeSeoPath(req.path);
-      const seoPage = getSeoPageByPath(normPath) ?? null;
-      const injected = injectSeoIntoHtmlTemplate(cachedDistTemplate, seoPage, origin);
-      res.status(200).set({ 'Content-Type': 'text/html; charset=utf-8' }).end(injected);
-    });
+        const injected = injectSeoIntoHtmlTemplate(cachedDistTemplate, seoPage, origin);
+        res.status(200).set({ 'Content-Type': 'text/html; charset=utf-8' }).end(injected);
+      });
+    }
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`WuKong-Vid Core Server listening at http://0.0.0.0:${PORT}`);
-  });
+  return app;
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-});
+const isDirectExecution = (() => {
+  if (typeof require === 'function' && typeof module === 'object' && module !== null) {
+    return require.main === module;
+  }
+  const entryMetaUrl =
+    typeof import.meta !== 'undefined' ? (import.meta as { url?: string }).url : undefined;
+  if (typeof entryMetaUrl === 'string' && entryMetaUrl.length > 0 && process.argv[1]) {
+    try {
+      return (
+        fs.realpathSync(path.resolve(process.argv[1])) ===
+        fs.realpathSync(fileURLToPath(entryMetaUrl))
+      );
+    } catch {
+      return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(entryMetaUrl));
+    }
+  }
+  return false;
+})();
+
+if (isDirectExecution) {
+  createApp()
+    .then((app) => {
+      app.listen(PORT, '0.0.0.0', () => {
+        console.log(`WuKong-Vid Core Server listening at http://0.0.0.0:${PORT}`);
+      });
+    })
+    .catch((err) => {
+      console.error('Failed to start server:', err);
+      process.exit(1);
+    });
+}
+

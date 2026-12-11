@@ -65,48 +65,66 @@ export class DirectMediaAdapter implements PlatformAdapter {
         probeHeaders['Cookie'] = cookies;
       }
 
+      let probeStatus = 0;
+      let probeSucceeded = false;
       try {
         const { response: headRes } = await safeFetch(url, {
           method: 'HEAD',
           headers: probeHeaders,
-          signal: AbortSignal.timeout(2500),
+          signal: AbortSignal.timeout(2200),
         });
 
+        probeStatus = headRes.status;
         if (headRes.ok) {
           contentType = (headRes.headers.get('content-type') || '').toLowerCase();
           const len = headRes.headers.get('content-length');
           if (len) contentLength = parseInt(len, 10);
+          probeSucceeded = true;
           await headRes.body?.cancel().catch(() => {});
-        } else if (headRes.status === 403 || headRes.status === 405) {
-          await headRes.body?.cancel().catch(() => {});
-          const { response: rangeRes } = await safeFetch(url, {
-            method: 'GET',
-            headers: {
-              ...probeHeaders,
-              Range: 'bytes=0-1024',
-            },
-            signal: AbortSignal.timeout(2500),
-          });
-          if (rangeRes.ok || rangeRes.status === 206) {
-            contentType = (rangeRes.headers.get('content-type') || '').toLowerCase();
-            const contentRange = rangeRes.headers.get('content-range');
-            if (contentRange) {
-              const total = contentRange.split('/')[1];
-              if (total && total !== '*') contentLength = parseInt(total, 10);
-            }
-          }
-          await rangeRes.body?.cancel().catch(() => {});
         } else {
           await headRes.body?.cancel().catch(() => {});
+          if (headRes.status === 401 || headRes.status === 403 || headRes.status === 405 || headRes.status === 400) {
+            const { response: rangeRes } = await safeFetch(url, {
+              method: 'GET',
+              headers: {
+                ...probeHeaders,
+                Range: 'bytes=0-1024',
+              },
+              signal: AbortSignal.timeout(2200),
+            });
+            probeStatus = rangeRes.status;
+            if (rangeRes.ok || rangeRes.status === 206) {
+              probeSucceeded = true;
+              contentType = (rangeRes.headers.get('content-type') || '').toLowerCase();
+              const contentRange = rangeRes.headers.get('content-range');
+              if (contentRange) {
+                const total = contentRange.split('/')[1];
+                if (total && total !== '*') contentLength = parseInt(total, 10);
+              }
+            }
+            await rangeRes.body?.cancel().catch(() => {});
+          }
         }
       } catch {
-        // Probe fallback handled cleanly
+        // Probe fallback handled cleanly below
       }
 
-      if (contentType.includes('text/html') || contentType.includes('application/xhtml')) {
+      if (probeStatus >= 400 && !probeSucceeded) {
         return {
           success: false,
-          error: 'Target URL returned an HTML page rather than a direct media file.',
+          statusCode: probeStatus === 404 ? 404 : probeStatus >= 500 ? 502 : 403,
+          error: `Media URL returned HTTP ${probeStatus} and cannot be downloaded.`,
+        };
+      }
+
+      if (
+        contentType.includes('text/html') ||
+        contentType.includes('application/xhtml') ||
+        contentType.includes('application/json')
+      ) {
+        return {
+          success: false,
+          error: 'Target URL returned a webpage instead of a direct media file.',
         };
       }
 
@@ -142,22 +160,24 @@ export class DirectMediaAdapter implements PlatformAdapter {
               resolution: v.resolution,
               format: 'mp4',
               url: v.url,
+              audioUrl: v.audioOnlyUrl && v.audioOnlyUrl !== v.url ? v.audioOnlyUrl : undefined,
               width: v.width,
               height: v.height,
               isNative: idx === 0,
               hasAudio: true,
             });
           });
-          // Use lowest-bandwidth HLS variant for fastest MP3 audio extraction
+          // Prefer dedicated audio-only HLS rendition if present, otherwise lowest-bandwidth variant for fastest extraction
           const fastestVariant = variants[variants.length - 1];
+          const primaryHlsAudio = fastestVariant.audioOnlyUrl || fastestVariant.url;
           qualities.push({
             id: 'audio',
             label: 'MP3 Audio (320 kbps)',
             resolution: 'audio',
             format: 'mp3',
             bitrateKbps: 320,
-            url: fastestVariant.url,
-            audioUrl: url,
+            url: primaryHlsAudio,
+            audioUrl: primaryHlsAudio !== url ? url : undefined,
             isNative: true,
             hasAudio: true,
           });
@@ -185,15 +205,15 @@ export class DirectMediaAdapter implements PlatformAdapter {
           );
         }
       } else if (!isAudio) {
-        const format = lowerPath.endsWith('.webm') ? 'webm' : 'mp4';
+        const needsContainerConvert = lowerPath.endsWith('.webm') || lowerPath.endsWith('.mov');
         qualities.push(
           {
             id: 'native_video',
-            label: `Original ${format.toUpperCase()} Stream`,
+            label: needsContainerConvert ? 'Original Video Stream (MP4)' : 'Original MP4 Stream',
             resolution: 'original',
-            format,
+            format: 'mp4',
             url,
-            isNative: true,
+            isNative: !needsContainerConvert,
             fileSizeBytes: contentLength,
             fileSizeFormatted: formatBytes(contentLength),
             hasAudio: true,
@@ -212,12 +232,12 @@ export class DirectMediaAdapter implements PlatformAdapter {
       } else {
         qualities.push({
           id: 'audio',
-          label: lowerPath.endsWith('.m4a') ? 'Original M4A Audio' : 'Original MP3 Audio',
+          label: lowerPath.endsWith('.mp3') ? 'Original MP3 Audio' : 'MP3 Audio (320 kbps)',
           resolution: 'audio',
-          format: lowerPath.endsWith('.m4a') ? 'm4a' : 'mp3',
+          format: 'mp3',
           bitrateKbps: 320,
           url,
-          isNative: true,
+          isNative: lowerPath.endsWith('.mp3'),
           fileSizeBytes: contentLength,
           fileSizeFormatted: formatBytes(contentLength),
           hasAudio: true,

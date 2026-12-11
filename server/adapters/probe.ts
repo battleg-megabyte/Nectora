@@ -23,13 +23,38 @@ export interface HlsVariantInfo {
   height?: number;
   bandwidth?: number;
   url: string;
+  audioOnlyUrl?: string;
 }
 
+export interface StreamVerifyResult {
+  ok: boolean;
+  contentType?: string;
+  fileSizeBytes?: number;
+  isHls?: boolean;
+  statusCode?: number;
+  reason?: string;
+}
+
+let cachedFfprobePath: string | null = null;
 function getFfprobePath(): string {
+  if (cachedFfprobePath) return cachedFfprobePath;
   for (const candidate of ['/usr/bin/ffprobe', '/usr/local/bin/ffprobe']) {
-    if (fs.existsSync(candidate)) return candidate;
+    if (fs.existsSync(candidate)) {
+      cachedFfprobePath = candidate;
+      return candidate;
+    }
   }
+  cachedFfprobePath = 'ffprobe';
   return 'ffprobe';
+}
+
+export function parseDimensionsFromUrl(url: string): { width?: number; height?: number } {
+  const m = String(url || '').match(/\/(?:vid|video)\/(?:[a-z0-9_]+\/)?(\d{2,4})x(\d{2,4})\//i);
+  if (!m) return {};
+  const width = parseInt(m[1], 10);
+  const height = parseInt(m[2], 10);
+  if (width > 0 && height > 0) return { width, height };
+  return {};
 }
 
 function buildProbeHeaders(parsedUrl: URL, platform?: PlatformType): { userAgent: string; headers: string[] } {
@@ -82,6 +107,223 @@ function buildProbeHeaders(parsedUrl: URL, platform?: PlatformType): { userAgent
   return { userAgent, headers };
 }
 
+function buildFetchHeadersObject(parsedUrl: URL, platform?: PlatformType): Record<string, string> {
+  const { userAgent, headers } = buildProbeHeaders(parsedUrl, platform);
+  const out: Record<string, string> = {
+    'User-Agent': userAgent,
+    Accept: '*/*',
+  };
+  for (const h of headers) {
+    const idx = h.indexOf(':');
+    if (idx > 0) {
+      out[h.slice(0, idx).trim()] = h.slice(idx + 1).trim();
+    }
+  }
+  return out;
+}
+
+const streamVerifyCache = new Map<string, { expiresAt: number; result: StreamVerifyResult }>();
+const streamVerifyInFlight = new Map<string, Promise<StreamVerifyResult>>();
+const STREAM_VERIFY_TTL_MS = 90_000;
+
+function isRejectedContentType(ctype: string, urlLower: string): boolean {
+  if (!ctype) return false;
+  if (
+    ctype.includes('text/html') ||
+    ctype.includes('application/xhtml') ||
+    ctype.includes('application/json') ||
+    ctype.includes('text/xml') ||
+    ctype.includes('application/xml') ||
+    ctype.startsWith('image/')
+  ) {
+    return true;
+  }
+  if (ctype.includes('text/plain') && !urlLower.includes('.m3u8')) {
+    return true;
+  }
+  return false;
+}
+
+export async function verifyDownloadableStream(
+  streamUrl: string,
+  platform?: PlatformType
+): Promise<StreamVerifyResult> {
+  if (!streamUrl) return { ok: false, reason: 'Empty URL' };
+
+  const cached = streamVerifyCache.get(streamUrl);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.result;
+  }
+
+  const inflight = streamVerifyInFlight.get(streamUrl);
+  if (inflight) return inflight;
+
+  const task = (async (): Promise<StreamVerifyResult> => {
+    try {
+      const safe = await validateSafeUrl(streamUrl);
+      if (!safe.safe || !validateFfmpegRemoteUrl(streamUrl)) {
+        return { ok: false, reason: safe.error || 'Unsafe URL' };
+      }
+
+      const parsedUrl = new URL(streamUrl);
+      const urlLower = streamUrl.toLowerCase();
+      const baseHeaders = buildFetchHeadersObject(parsedUrl, platform);
+      const looksHls = urlLower.includes('.m3u8');
+
+      const inspectResponse = async (
+        res: globalThis.Response,
+        usedGet: boolean
+      ): Promise<StreamVerifyResult> => {
+        const ctype = (res.headers.get('content-type') || '').toLowerCase();
+        const isHls = looksHls || ctype.includes('mpegurl') || ctype.includes('m3u8');
+
+        if (!res.ok && res.status !== 206) {
+          await res.body?.cancel().catch(() => {});
+          return { ok: false, statusCode: res.status, reason: `HTTP ${res.status}` };
+        }
+
+        if (isRejectedContentType(ctype, urlLower)) {
+          await res.body?.cancel().catch(() => {});
+          return { ok: false, statusCode: res.status, contentType: ctype, reason: `Non-media content-type: ${ctype}` };
+        }
+
+        let fileSizeBytes: number | undefined;
+        const clen = res.headers.get('content-length');
+        const crange = res.headers.get('content-range');
+        if (crange) {
+          const total = crange.split('/')[1];
+          if (total && total !== '*') {
+            const parsedTotal = parseInt(total, 10);
+            if (Number.isFinite(parsedTotal) && parsedTotal > 0) fileSizeBytes = parsedTotal;
+          }
+        }
+        if (!fileSizeBytes && clen) {
+          const parsedLen = parseInt(clen, 10);
+          if (parsedLen === 0 && !isHls) {
+            await res.body?.cancel().catch(() => {});
+            return { ok: false, statusCode: res.status, contentType: ctype, reason: 'Empty 0-byte file' };
+          }
+          if (Number.isFinite(parsedLen) && parsedLen > 0 && res.status !== 206) {
+            fileSizeBytes = parsedLen;
+          }
+        }
+
+        if (isHls && usedGet && res.body) {
+          const reader = res.body.getReader();
+          const first = await reader.read();
+          await reader.cancel().catch(() => {});
+          const sample = first.value ? Buffer.from(first.value).toString('utf8') : '';
+          if (!sample.includes('#EXTM3U')) {
+            return { ok: false, statusCode: res.status, contentType: ctype, reason: 'Invalid HLS playlist header' };
+          }
+          return { ok: true, statusCode: res.status, contentType: ctype, isHls: true, fileSizeBytes };
+        }
+
+        if (usedGet && res.body) {
+          const reader = res.body.getReader();
+          const first = await reader.read();
+          await reader.cancel().catch(() => {});
+          if (!first.value || first.value.length === 0) {
+            return { ok: false, statusCode: res.status, contentType: ctype, reason: 'Stream returned 0 bytes' };
+          }
+          const headText = Buffer.from(first.value.slice(0, 64)).toString('utf8').trim().toLowerCase();
+          if (headText.startsWith('<!doctype html') || headText.startsWith('<html') || headText.startsWith('{"error"')) {
+            return { ok: false, statusCode: res.status, contentType: ctype, reason: 'Upstream body is HTML/JSON error' };
+          }
+        } else {
+          await res.body?.cancel().catch(() => {});
+        }
+
+        return { ok: true, statusCode: res.status, contentType: ctype, isHls, fileSizeBytes };
+      };
+
+      // Fast HEAD first (unless HLS or known HEAD-rejecting CDN like tiktokcdn)
+      const skipHeadForGetRange =
+        !looksHls &&
+        (urlLower.includes('tiktokcdn') ||
+          urlLower.includes('muscdn.com') ||
+          urlLower.includes('ibytedtos.com') ||
+          urlLower.includes('byteoversea.com'));
+
+      let result: StreamVerifyResult = { ok: false, reason: 'Unreachable' };
+      if (!looksHls) {
+        let shouldTryRangeGet = skipHeadForGetRange;
+        if (!skipHeadForGetRange) {
+          try {
+            const { response: headRes } = await safeFetch(streamUrl, {
+              method: 'HEAD',
+              headers: baseHeaders,
+              signal: AbortSignal.timeout(3200),
+            });
+            if (headRes.ok) {
+              result = await inspectResponse(headRes, false);
+            } else {
+              const st = headRes.status;
+              await headRes.body?.cancel().catch(() => {});
+              if (st !== 404 && st !== 410) {
+                shouldTryRangeGet = true;
+              }
+              result = { ok: false, statusCode: st, reason: `HTTP ${st}` };
+            }
+          } catch (err: any) {
+            shouldTryRangeGet = true;
+            result = { ok: false, reason: err?.message || 'Timeout/network error' };
+          }
+        }
+
+        if (shouldTryRangeGet) {
+          for (const hdrs of [
+            { ...baseHeaders, Range: 'bytes=0-511' },
+            { 'User-Agent': baseHeaders['User-Agent'], Accept: '*/*', Range: 'bytes=0-511' },
+          ]) {
+            try {
+              const { response: rangeRes } = await safeFetch(streamUrl, {
+                method: 'GET',
+                headers: hdrs,
+                signal: AbortSignal.timeout(3500),
+              });
+              result = await inspectResponse(rangeRes, true);
+              if (result.ok) break;
+            } catch {}
+          }
+        }
+      } else {
+        try {
+          const { response: hlsRes } = await safeFetch(streamUrl, {
+            method: 'GET',
+            headers: {
+              ...baseHeaders,
+              Accept: 'application/vnd.apple.mpegurl, application/x-mpegURL, */*',
+            },
+            signal: AbortSignal.timeout(3500),
+          });
+          result = await inspectResponse(hlsRes, true);
+        } catch (err: any) {
+          result = { ok: false, reason: err?.message || 'HLS unreachable' };
+        }
+      }
+
+      if (result.ok) {
+        if (streamVerifyCache.size >= 400) {
+          const oldest = streamVerifyCache.keys().next().value;
+          if (oldest) streamVerifyCache.delete(oldest);
+        }
+        streamVerifyCache.set(streamUrl, { expiresAt: Date.now() + STREAM_VERIFY_TTL_MS, result });
+      }
+      return result;
+    } catch (err: any) {
+      return { ok: false, reason: err?.message || 'Verification failed' };
+    }
+  })();
+
+  streamVerifyInFlight.set(streamUrl, task);
+  try {
+    return await task;
+  } finally {
+    streamVerifyInFlight.delete(streamUrl);
+  }
+}
+
 export function normalizeResolutionFromDimensions(width?: number, height?: number): string | undefined {
   const w = Number(width) || 0;
   const h = Number(height) || 0;
@@ -113,6 +355,7 @@ export function formatFriendlyCodec(raw?: string): string | undefined {
 }
 
 const probeCache = new Map<string, { expiresAt: number; result: StreamProbeResult }>();
+const probeInFlight = new Map<string, Promise<StreamProbeResult>>();
 const PROBE_CACHE_TTL_MS = 120_000;
 
 export async function probeMediaStream(
@@ -132,75 +375,87 @@ export async function probeMediaStream(
     return cached.result;
   }
 
-  try {
-    const safe = await validateSafeUrl(streamUrl);
-    if (!safe.safe || !validateFfmpegRemoteUrl(streamUrl)) {
+  const inflight = probeInFlight.get(streamUrl);
+  if (inflight) return inflight;
+
+  const task = (async (): Promise<StreamProbeResult> => {
+    try {
+      const safe = await validateSafeUrl(streamUrl);
+      if (!safe.safe || !validateFfmpegRemoteUrl(streamUrl)) {
+        return empty;
+      }
+
+      const parsedUrl = new URL(streamUrl);
+      const { userAgent, headers } = buildProbeHeaders(parsedUrl, platform);
+
+      const args = [
+        '-v', 'quiet',
+        '-print_format', 'json',
+        '-show_streams',
+        '-show_format',
+        '-rw_timeout', '2400000',
+        '-protocol_whitelist', 'http,https,httpproxy,tcp,tls,crypto',
+        '-user_agent', userAgent,
+      ];
+      if (headers.length > 0) {
+        args.push('-headers', `${headers.join('\r\n')}\r\n`);
+      }
+      args.push(streamUrl);
+
+      const stdout = await new Promise<string>((resolve, reject) => {
+        execFile(
+          getFfprobePath(),
+          args,
+          { timeout: 2800, maxBuffer: 2 * 1024 * 1024 },
+          (err, out) => {
+            if (err || !out) return reject(err || new Error('ffprobe empty'));
+            resolve(out);
+          }
+        );
+      });
+
+      const data = JSON.parse(stdout);
+      const streams: any[] = Array.isArray(data?.streams) ? data.streams : [];
+      const videoStream = streams.find((s) => s.codec_type === 'video' && (Number(s.width) > 0 || Number(s.height) > 0));
+      const audioStream = streams.find((s) => s.codec_type === 'audio');
+
+      const width = videoStream ? Number(videoStream.width) || undefined : undefined;
+      const height = videoStream ? Number(videoStream.height) || undefined : undefined;
+      const shortEdge = width && height ? Math.min(width, height) : height || width;
+      const resolution = normalizeResolutionFromDimensions(width, height);
+      const durationRaw = Number(data?.format?.duration);
+      const sizeRaw = Number(data?.format?.size);
+
+      const result: StreamProbeResult = {
+        probed: streams.length > 0,
+        width,
+        height,
+        shortEdge,
+        resolution,
+        vcodec: formatFriendlyCodec(videoStream?.codec_name),
+        acodec: formatFriendlyCodec(audioStream?.codec_name),
+        hasVideo: Boolean(videoStream),
+        hasAudio: Boolean(audioStream),
+        durationSeconds: Number.isFinite(durationRaw) && durationRaw > 0 ? Math.round(durationRaw) : undefined,
+        fileSizeBytes: Number.isFinite(sizeRaw) && sizeRaw > 0 ? sizeRaw : undefined,
+      };
+
+      if (probeCache.size >= 250) {
+        const oldest = probeCache.keys().next().value;
+        if (oldest) probeCache.delete(oldest);
+      }
+      probeCache.set(streamUrl, { expiresAt: Date.now() + PROBE_CACHE_TTL_MS, result });
+      return result;
+    } catch {
       return empty;
     }
+  })();
 
-    const parsedUrl = new URL(streamUrl);
-    const { userAgent, headers } = buildProbeHeaders(parsedUrl, platform);
-
-    const args = [
-      '-v', 'quiet',
-      '-print_format', 'json',
-      '-show_streams',
-      '-show_format',
-      '-rw_timeout', '2200000',
-      '-protocol_whitelist', 'http,https,tcp,tls,crypto',
-      '-user_agent', userAgent,
-    ];
-    if (headers.length > 0) {
-      args.push('-headers', `${headers.join('\r\n')}\r\n`);
-    }
-    args.push(streamUrl);
-
-    const stdout = await new Promise<string>((resolve, reject) => {
-      execFile(
-        getFfprobePath(),
-        args,
-        { timeout: 2600, maxBuffer: 2 * 1024 * 1024 },
-        (err, out) => {
-          if (err || !out) return reject(err || new Error('ffprobe empty'));
-          resolve(out);
-        }
-      );
-    });
-
-    const data = JSON.parse(stdout);
-    const streams: any[] = Array.isArray(data?.streams) ? data.streams : [];
-    const videoStream = streams.find((s) => s.codec_type === 'video' && (Number(s.width) > 0 || Number(s.height) > 0));
-    const audioStream = streams.find((s) => s.codec_type === 'audio');
-
-    const width = videoStream ? Number(videoStream.width) || undefined : undefined;
-    const height = videoStream ? Number(videoStream.height) || undefined : undefined;
-    const shortEdge = width && height ? Math.min(width, height) : height || width;
-    const resolution = normalizeResolutionFromDimensions(width, height);
-    const durationRaw = Number(data?.format?.duration);
-    const sizeRaw = Number(data?.format?.size);
-
-    const result: StreamProbeResult = {
-      probed: streams.length > 0,
-      width,
-      height,
-      shortEdge,
-      resolution,
-      vcodec: formatFriendlyCodec(videoStream?.codec_name),
-      acodec: formatFriendlyCodec(audioStream?.codec_name),
-      hasVideo: Boolean(videoStream),
-      hasAudio: Boolean(audioStream),
-      durationSeconds: Number.isFinite(durationRaw) && durationRaw > 0 ? Math.round(durationRaw) : undefined,
-      fileSizeBytes: Number.isFinite(sizeRaw) && sizeRaw > 0 ? sizeRaw : undefined,
-    };
-
-    if (probeCache.size >= 250) {
-      const oldest = probeCache.keys().next().value;
-      if (oldest) probeCache.delete(oldest);
-    }
-    probeCache.set(streamUrl, { expiresAt: Date.now() + PROBE_CACHE_TTL_MS, result });
-    return result;
-  } catch {
-    return empty;
+  probeInFlight.set(streamUrl, task);
+  try {
+    return await task;
+  } finally {
+    probeInFlight.delete(streamUrl);
   }
 }
 
@@ -225,6 +480,29 @@ export async function parseHlsMasterVariants(m3u8Url: string): Promise<HlsVarian
 
     const lines = text.split(/\r?\n/).map((l) => l.trim());
     const base = finalUrl || m3u8Url;
+    const audioGroupMap = new Map<string, string>();
+    let defaultAudioTrackUrl: string | undefined;
+
+    for (const line of lines) {
+      if (!line.startsWith('#EXT-X-MEDIA:') || !/TYPE=AUDIO/i.test(line)) continue;
+      const uriMatch = line.match(/URI="([^"]+)"/i);
+      if (!uriMatch?.[1]) continue;
+      try {
+        const resolvedAudio = new URL(uriMatch[1], base).toString();
+        const safeAud = await validateSafeUrl(resolvedAudio);
+        if (!safeAud.safe) continue;
+        const groupMatch = line.match(/GROUP-ID="([^"]+)"/i);
+        if (groupMatch?.[1] && (!audioGroupMap.has(groupMatch[1]) || /DEFAULT=YES/i.test(line))) {
+          audioGroupMap.set(groupMatch[1], resolvedAudio);
+        }
+        if (!defaultAudioTrackUrl || /DEFAULT=YES/i.test(line)) {
+          defaultAudioTrackUrl = resolvedAudio;
+        }
+      } catch {
+        continue;
+      }
+    }
+
     const seenRes = new Set<string>();
     const variants: HlsVariantInfo[] = [];
 
@@ -253,6 +531,8 @@ export async function parseHlsMasterVariants(m3u8Url: string): Promise<HlsVarian
 
       const resMatch = line.match(/RESOLUTION=(\d+)x(\d+)/i);
       const bwMatch = line.match(/BANDWIDTH=(\d+)/i);
+      const audGroup = line.match(/AUDIO="([^"]+)"/i)?.[1];
+      const matchedAudioOnly = (audGroup && audioGroupMap.get(audGroup)) || defaultAudioTrackUrl;
       const width = resMatch ? parseInt(resMatch[1], 10) : undefined;
       const height = resMatch ? parseInt(resMatch[2], 10) : undefined;
       const bw = bwMatch ? parseInt(bwMatch[1], 10) : undefined;
@@ -266,6 +546,7 @@ export async function parseHlsMasterVariants(m3u8Url: string): Promise<HlsVarian
           height,
           bandwidth: bw,
           url: resolvedUri,
+          audioOnlyUrl: matchedAudioOnly,
         });
       }
     }

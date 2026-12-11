@@ -59,8 +59,8 @@ async function runWithSnapSaveLock<T>(task: () => Promise<T>): Promise<T> {
   await prev;
   try {
     const elapsed = Date.now() - lastFbSnapDoneAt;
-    if (elapsed < 850) {
-      await new Promise((r) => setTimeout(r, 850 - elapsed));
+    if (elapsed < 320) {
+      await new Promise((r) => setTimeout(r, 320 - elapsed));
     }
     return await task();
   } finally {
@@ -75,7 +75,7 @@ async function getSnapSaveSessionCookie(forceRefresh = false): Promise<string> {
   }
   try {
     const ssLanding = await fetch('https://snapsave.app/download-facebook-video', {
-      signal: AbortSignal.timeout(5500),
+      signal: AbortSignal.timeout(3800),
       headers: {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
@@ -566,15 +566,14 @@ export class FacebookAdapter implements PlatformAdapter {
       };
 
       const trySnapSave = async (): Promise<AdapterResult> => {
-        for (let attempt = 0; attempt < snapTargetCandidates.length && attempt < 2; attempt++) {
-          const snapResData = await runWithSnapSaveLock(async () => {
-            const sessionCookie = await getSnapSaveSessionCookie(attempt > 0);
-            const snapForm = new URLSearchParams();
-            snapForm.append('url', snapTargetCandidates[attempt] || queryUrl);
-            const snapRes = await fetch('https://snapsave.app/action.php?lang=en', {
-              method: 'POST',
-              body: snapForm.toString(),
-              signal: AbortSignal.timeout(4800),
+        const snapResData = await runWithSnapSaveLock(async () => {
+          const sessionCookie = await getSnapSaveSessionCookie(false);
+          const snapForm = new URLSearchParams();
+          snapForm.append('url', queryUrl);
+          const snapRes = await fetch('https://snapsave.app/action.php?lang=en', {
+            method: 'POST',
+            body: snapForm.toString(),
+            signal: AbortSignal.timeout(7500),
               headers: {
                 'User-Agent':
                   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
@@ -739,19 +738,13 @@ export class FacebookAdapter implements PlatformAdapter {
               }
             }
           }
-          if (attempt < 1) {
-            await new Promise((r) => setTimeout(r, 120));
-          }
-        }
         throw new Error('SnapSave failed');
       };
 
       const tryYtDlp = async (): Promise<AdapterResult> => {
-        for (const candidate of snapTargetCandidates.slice(0, 2)) {
-          const ytdlpResult = await extractWithYtDlp(candidate, 'facebook', activeCookies);
-          if (ytdlpResult.success && ytdlpResult.data) {
-            return ytdlpResult;
-          }
+        const ytdlpResult = await extractWithYtDlp(queryUrl, 'facebook', activeCookies);
+        if (ytdlpResult.success && ytdlpResult.data) {
+          return ytdlpResult;
         }
         throw new Error('yt-dlp Facebook unavailable');
       };

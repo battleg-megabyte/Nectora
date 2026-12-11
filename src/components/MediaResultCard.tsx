@@ -19,10 +19,15 @@ import {
   ArrowRight,
   Share2,
   FolderOpen,
+  Info,
+  ChevronDown,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { MediaMetadata, QualityOption, DownloadHistoryItem } from '../types';
 import { PlatformIcon } from './PlatformIcon';
+import { LunarAudioPlayer } from './LunarAudioPlayer';
+import { ModalSheet } from './ModalSheet';
+import { DownloadNameModal, suggestBaseFilename } from './DownloadNameModal';
 
 interface MediaResultCardProps {
   media: MediaMetadata;
@@ -44,6 +49,15 @@ function safeHttpUrl(raw?: string): string | undefined {
   return undefined;
 }
 
+function extractDomain(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  try {
+    return new URL(raw).hostname.replace(/^www\./, '');
+  } catch {
+    return undefined;
+  }
+}
+
 export function MediaResultCard({
   media,
   preferredResolution = 'best',
@@ -53,7 +67,7 @@ export function MediaResultCard({
 }: MediaResultCardProps) {
   const findPreferredQuality = (m: MediaMetadata, pref: string): QualityOption => {
     if (pref === 'mp3') {
-      const mp3Item = m.qualities.find((q) => q.format === 'mp3' || q.format === 'm4a');
+      const mp3Item = m.qualities.find((q) => q.format === 'mp3');
       if (mp3Item) return mp3Item;
     } else if (pref !== 'best') {
       const exact = m.qualities.find((q) =>
@@ -62,7 +76,7 @@ export function MediaResultCard({
       if (exact) return exact;
     }
     return (
-      m.qualities.find((q) => q.format !== 'mp3' && q.format !== 'm4a') ||
+      m.qualities.find((q) => q.format !== 'mp3') ||
       m.qualities[0] ||
       m.qualities[1]
     );
@@ -88,7 +102,12 @@ export function MediaResultCard({
   } | null>(null);
   const [downloadSuccessId, setDownloadSuccessId] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
-  const [streamFilter, setStreamFilter] = useState<'all' | 'video' | 'audio'>('all');
+  const [streamFilter, setStreamFilter] = useState<'all' | 'video' | 'audio'>(() =>
+    preferredResolution === 'mp3' &&
+    media.qualities.some((q) => q.format === 'mp3')
+      ? 'audio'
+      : 'all'
+  );
   const [hasVideoError, setHasVideoError] = useState(false);
   const [hasThumbError, setHasThumbError] = useState(false);
   const [hasAvatarError, setHasAvatarError] = useState(false);
@@ -114,14 +133,25 @@ export function MediaResultCard({
   } | null>(null);
   const [previewDownloadedModal, setPreviewDownloadedModal] = useState(false);
   const [toastPaused, setToastPaused] = useState(false);
+  const [showStreamDetails, setShowStreamDetails] = useState(false);
+  const [pendingNameQuality, setPendingNameQuality] = useState<QualityOption | null>(null);
+  const [activeDownloadFilename, setActiveDownloadFilename] = useState<string>('');
+  const [lastChosenFilename, setLastChosenFilename] = useState<string | null>(null);
 
   const safeThumbUrl = safeHttpUrl(media.thumbnailUrl);
   const safeAvatarUrl = safeHttpUrl(media.author.avatarUrl);
   const safeProfileUrl = safeHttpUrl(media.author.profileUrl);
+  const safeOriginalUrl = safeHttpUrl(media.originalUrl);
+  const sourceDomain = extractDomain(safeOriginalUrl || selectedQuality?.url);
 
   useEffect(() => {
     setSelectedQuality(findPreferredQuality(media, preferredResolution));
-    setStreamFilter('all');
+    setStreamFilter(
+      preferredResolution === 'mp3' &&
+        media.qualities.some((q) => q.format === 'mp3')
+        ? 'audio'
+        : 'all'
+    );
     setHasVideoError(false);
     setHasThumbError(false);
     setHasAvatarError(false);
@@ -132,6 +162,9 @@ export function MediaResultCard({
     setDuration(0);
     setDownloadError(null);
     setDownloadSuccessId(null);
+    setPendingNameQuality(null);
+    setActiveDownloadFilename('');
+    setLastChosenFilename(null);
   }, [media.id, preferredResolution]);
 
   useEffect(() => {
@@ -140,20 +173,6 @@ export function MediaResultCard({
       abortControllerRef.current = null;
     };
   }, []);
-
-  useEffect(() => {
-    if (!previewDownloadedModal) return;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setPreviewDownloadedModal(false);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => {
-      document.body.style.overflow = prevOverflow;
-      window.removeEventListener('keydown', onKey);
-    };
-  }, [previewDownloadedModal]);
 
   useEffect(() => {
     if (!downloadNotification?.open || previewDownloadedModal || toastPaused) return;
@@ -261,7 +280,16 @@ export function MediaResultCard({
     }
   };
 
-  const handleDownload = async (quality: QualityOption) => {
+  const requestNamedDownload = (quality: QualityOption) => {
+    handleQualitySelect(quality);
+    setPendingNameQuality(quality);
+  };
+
+  const handleDownload = async (
+    quality: QualityOption,
+    customFilename?: string,
+    customBaseName?: string
+  ) => {
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
     }
@@ -269,6 +297,16 @@ export function MediaResultCard({
     abortControllerRef.current = controller;
 
     try {
+      const normalizedFmt = quality.format.toLowerCase();
+      const fileExt: 'mp3' | 'mp4' = normalizedFmt === 'mp3' ? 'mp3' : 'mp4';
+      const isAudioFormat = fileExt === 'mp3';
+      const defaultBase = suggestBaseFilename(media.title);
+      const cleanFilename = customFilename || `${defaultBase}.${fileExt}`;
+      const displayTitle =
+        customBaseName || media.title || (isAudioFormat ? 'Downloaded Audio' : 'Downloaded Video');
+
+      setActiveDownloadFilename(cleanFilename);
+      setLastChosenFilename(cleanFilename);
       setDownloadingId(quality.id);
       setDownloadSuccessId(null);
       setDownloadError(null);
@@ -282,33 +320,24 @@ export function MediaResultCard({
         formattedSpeed: 'Connecting',
       });
 
-      const cleanTitle =
-        (media.title || 'media')
-          .replace(/[^a-zA-Z0-9_-]/g, '_')
-          .replace(/_+/g, '_')
-          .replace(/^_+|_+$/g, '')
-          .slice(0, 45) || 'wukong_vid_media';
-
-      const normalizedFmt = quality.format.toLowerCase();
-      const fileExt: 'mp3' | 'm4a' | 'webm' | 'mp4' =
-        normalizedFmt === 'mp3'
-          ? 'mp3'
-          : normalizedFmt === 'm4a'
-            ? 'm4a'
-            : normalizedFmt === 'webm'
-              ? 'webm'
-              : 'mp4';
-      const isAudioFormat = fileExt === 'mp3' || fileExt === 'm4a';
-      const cleanFilename = `${cleanTitle}_${isAudioFormat && quality.bitrateKbps ? `${quality.bitrateKbps}kbps` : quality.resolution}.${fileExt}`;
+      const displayQualitySpec = isAudioFormat
+        ? quality.bitrateKbps
+          ? `${quality.bitrateKbps} kbps`
+          : '320 kbps'
+        : quality.resolution;
       const audioParam = quality.audioUrl ? `&audioUrl=${encodeURIComponent(quality.audioUrl)}` : '';
       const sizeParam = quality.fileSizeBytes ? `&fileSizeBytes=${quality.fileSizeBytes}` : '';
       const bitrateParam =
         isAudioFormat && quality.bitrateKbps ? `&bitrate=${quality.bitrateKbps}k` : '';
+      const titleMetaParam =
+        isAudioFormat && displayTitle ? `&title=${encodeURIComponent(displayTitle)}` : '';
+      const artistMetaParam =
+        isAudioFormat && media.author?.name ? `&artist=${encodeURIComponent(media.author.name)}` : '';
       const scaleParam =
         !isAudioFormat && !quality.isNative && quality.targetHeight && quality.targetHeight <= 720
           ? `&scaleHeight=${quality.targetHeight}`
           : '';
-      const downloadEndpoint = `/api/download?url=${encodeURIComponent(quality.url)}${audioParam}&filename=${encodeURIComponent(cleanFilename)}&format=${fileExt}&resolution=${quality.resolution}${sizeParam}${bitrateParam}${scaleParam}`;
+      const downloadEndpoint = `/api/download?url=${encodeURIComponent(quality.url)}${audioParam}&filename=${encodeURIComponent(cleanFilename)}&format=${fileExt}&resolution=${quality.resolution}${sizeParam}${bitrateParam}${titleMetaParam}${artistMetaParam}${scaleParam}`;
 
       const response = await fetch(downloadEndpoint, { signal: controller.signal });
       if (!response.ok) {
@@ -397,14 +426,7 @@ export function MediaResultCard({
         formattedSpeed: 'Saved',
       });
 
-      const mimeType =
-        fileExt === 'mp3'
-          ? 'audio/mpeg'
-          : fileExt === 'm4a'
-            ? 'audio/mp4'
-            : fileExt === 'webm'
-              ? 'video/webm'
-              : 'video/mp4';
+      const mimeType = fileExt === 'mp3' ? 'audio/mpeg' : 'video/mp4';
       const blob = new Blob(chunks, { type: mimeType });
       const blobUrl = window.URL.createObjectURL(blob);
       const file = new File([blob], cleanFilename, { type: mimeType });
@@ -439,14 +461,14 @@ export function MediaResultCard({
 
       setDownloadNotification({
         open: true,
-        title: media.title || (isAudioFormat ? 'Downloaded Audio' : 'Downloaded Video'),
+        title: displayTitle,
         blobUrl,
         downloadEndpoint,
         file,
         canShareFile,
         filename: cleanFilename,
         qualityLabel: quality.label,
-        resolution: quality.resolution,
+        resolution: displayQualitySpec,
         sizeFormatted: finalSizeFormatted,
         platform: media.platform,
         isAudioOnly: isAudioFormat,
@@ -460,16 +482,19 @@ export function MediaResultCard({
 
       onSaveHistory({
         id: `${media.id}_${Date.now()}`,
-        title: media.title,
+        title: displayTitle,
         platform: media.platform,
         thumbnailUrl: media.thumbnailUrl,
         qualityLabel: quality.label,
         resolution: quality.resolution,
         format: quality.format,
         url: quality.url,
+        audioUrl: quality.audioUrl,
+        bitrateKbps: quality.bitrateKbps,
         downloadedAt: Date.now(),
         authorName: media.author.name,
         fileSizeFormatted: finalSizeFormatted,
+        savedFilename: cleanFilename,
       });
 
       setDownloadSuccessId(quality.id);
@@ -492,21 +517,30 @@ export function MediaResultCard({
     }
   };
 
-  const isSelectedAudio =
-    selectedQuality?.format === 'mp3' || selectedQuality?.format === 'm4a';
+  const isSelectedAudio = selectedQuality?.format === 'mp3';
 
   const localAudioBlob = isSelectedAudio ? downloadedAudioBlobs[selectedQuality.id] : undefined;
-  const previewSource = localAudioBlob
-    ? localAudioBlob
-    : selectedQuality?.url
-      ? `/api/proxy-media?url=${encodeURIComponent(selectedQuality.url)}${
-          selectedQuality.audioUrl ? `&audioUrl=${encodeURIComponent(selectedQuality.audioUrl)}` : ''
-        }${
-          isSelectedAudio
-            ? `&format=${selectedQuality.format}${selectedQuality.bitrateKbps ? `&bitrate=${selectedQuality.bitrateKbps}k` : ''}${audioRetryNonce > 0 ? `&r=${audioRetryNonce}` : ''}`
-            : ''
+  const isDownloadingSelectedAudio =
+    isSelectedAudio && downloadingId === selectedQuality.id && !localAudioBlob;
+  const audioMetaQuery =
+    isSelectedAudio
+      ? `${media.title ? `&title=${encodeURIComponent(media.title)}` : ''}${
+          media.author?.name ? `&artist=${encodeURIComponent(media.author.name)}` : ''
         }`
       : '';
+  const previewSource = localAudioBlob
+    ? localAudioBlob
+    : isDownloadingSelectedAudio
+      ? ''
+      : selectedQuality?.url
+        ? `/api/proxy-media?url=${encodeURIComponent(selectedQuality.url)}${
+            selectedQuality.audioUrl ? `&audioUrl=${encodeURIComponent(selectedQuality.audioUrl)}` : ''
+          }${
+            isSelectedAudio
+              ? `&format=${selectedQuality.format}${selectedQuality.bitrateKbps ? `&bitrate=${selectedQuality.bitrateKbps}k` : ''}${audioMetaQuery}${audioRetryNonce > 0 ? `&r=${audioRetryNonce}` : ''}`
+              : ''
+          }`
+        : '';
 
   const isLandscapeVideo =
     !isSelectedAudio &&
@@ -521,15 +555,11 @@ export function MediaResultCard({
     ((downloadProgress?.percentage || 0) / 100) * progressRingCircumference;
 
   const audioQuality = media.qualities.find((q) => q.format.toLowerCase() === 'mp3');
-  const videoCount = media.qualities.filter(
-    (q) => q.format !== 'mp3' && q.format !== 'm4a'
-  ).length;
-  const audioCount = media.qualities.filter(
-    (q) => q.format === 'mp3' || q.format === 'm4a'
-  ).length;
+  const videoCount = media.qualities.filter((q) => q.format !== 'mp3').length;
+  const audioCount = media.qualities.filter((q) => q.format === 'mp3').length;
   const showFilterTabs = media.qualities.length >= 3 && videoCount > 0 && audioCount > 0;
   const visibleQualities = media.qualities.filter((q) => {
-    const isAud = q.format === 'mp3' || q.format === 'm4a';
+    const isAud = q.format === 'mp3';
     if (streamFilter === 'video') return !isAud;
     if (streamFilter === 'audio') return isAud;
     return true;
@@ -547,7 +577,7 @@ export function MediaResultCard({
     >
       {/* Open Hairline Top Metadata Strip (No Box Frame) */}
       <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-rose-300/15">
-        <div className="flex items-center gap-2 text-xs text-rose-100/80 min-w-0">
+        <div className="flex items-center gap-2 text-xs text-rose-100/80 min-w-0 flex-wrap">
           <PlatformIcon platform={media.platform} className="h-5 min-w-[24px] shrink-0" />
           <span className="font-semibold text-white capitalize">{media.platform}</span>
           <span className="text-rose-300/35" aria-hidden="true">
@@ -564,16 +594,46 @@ export function MediaResultCard({
               </span>
             </>
           )}
+          {sourceDomain && (
+            <>
+              <span className="text-rose-300/35 hidden sm:inline" aria-hidden="true">
+                ·
+              </span>
+              <span className="hidden sm:inline font-mono text-[11px] text-rose-100/60 truncate max-w-[160px]">
+                {sourceDomain}
+              </span>
+            </>
+          )}
         </div>
 
-        <div className="flex items-center gap-4 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowStreamDetails((prev) => !prev)}
+            aria-expanded={showStreamDetails}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              showStreamDetails
+                ? 'bg-rose-500/20 text-white'
+                : 'text-rose-200 hover:text-white hover:bg-white/[0.06]'
+            }`}
+          >
+            <Info className="w-3.5 h-3.5 text-rose-400" />
+            <span>Specs</span>
+            <ChevronDown
+              className={`w-3 h-3 transition-transform duration-150 ${
+                showStreamDetails ? 'rotate-180' : ''
+              }`}
+            />
+          </button>
+
           <button
             type="button"
             onClick={onOpenAiAnalysis}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium text-rose-200 hover:text-white hover:bg-white/[0.06] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <ScanSearch className="w-3.5 h-3.5 text-rose-400" />
-            <span>Media Insights</span>
+            <span className="hidden sm:inline">Media Insights</span>
+            <span className="sm:hidden">Insights</span>
           </button>
 
           <button
@@ -589,6 +649,19 @@ export function MediaResultCard({
             )}
             <span className="hidden sm:inline">{copiedLink ? 'Copied' : 'Copy URL'}</span>
           </button>
+
+          {safeOriginalUrl && (
+            <a
+              href={safeOriginalUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="w-8 h-8 flex items-center justify-center rounded-full text-rose-200/80 hover:text-white hover:bg-white/[0.06] transition-colors shrink-0"
+              title="Open original post"
+              aria-label="Open original post"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+            </a>
+          )}
         </div>
       </div>
 
@@ -644,36 +717,29 @@ export function MediaResultCard({
                     {selectedQuality.fileSizeFormatted ? ` · ${selectedQuality.fileSizeFormatted}` : ''}
                   </p>
                   <p className="text-[11px] text-rose-100/65">
-                    {audioStatus === 'ready'
-                      ? 'Ready to listen'
-                      : audioStatus === 'error'
-                        ? 'Preview blocked upstream — click Download below or retry'
-                        : 'Preparing audio stream...'}
+                    {isDownloadingSelectedAudio
+                      ? 'Saving file locally — player unlocks automatically when ready'
+                      : audioStatus === 'ready'
+                        ? 'Ready to listen'
+                        : audioStatus === 'error'
+                          ? 'Preview blocked upstream — click Download below or retry'
+                          : 'Preparing audio stream...'}
                   </p>
                 </div>
                 {previewSource && (
-                  <audio
-                    key={previewSource}
-                    src={previewSource}
-                    controls
-                    preload="metadata"
-                    onCanPlay={() => setAudioStatus('ready')}
-                    onLoadedMetadata={() => setAudioStatus('ready')}
-                    onError={() => setAudioStatus('error')}
-                    className="w-full max-w-[300px] rounded-full"
-                  />
-                )}
-                {audioStatus === 'error' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAudioStatus('loading');
-                      setAudioRetryNonce((n) => n + 1);
-                    }}
-                    className="text-xs font-medium text-rose-300 hover:text-white underline underline-offset-4 cursor-pointer"
-                  >
-                    Retry audio preview
-                  </button>
+                  <div className="w-full max-w-[330px]">
+                    <LunarAudioPlayer
+                      src={previewSource}
+                      title={media.title}
+                      fallbackDurationSeconds={media.durationSeconds}
+                      onReady={() => setAudioStatus('ready')}
+                      onError={() => setAudioStatus('error')}
+                      onRetry={() => {
+                        setAudioStatus('loading');
+                        setAudioRetryNonce((n) => n + 1);
+                      }}
+                    />
+                  </div>
                 )}
               </div>
             ) : previewSource && !hasVideoError ? (
@@ -847,6 +913,101 @@ export function MediaResultCard({
               </p>
             )}
 
+            {/* Scannable Active Selection Spec Summary */}
+            <div className="mt-3 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] font-mono text-rose-100/75 tabular-nums">
+              <span className="text-rose-300 font-semibold">
+                {selectedQuality.format.toUpperCase()}
+              </span>
+              <span className="text-rose-300/35" aria-hidden="true">
+                ·
+              </span>
+              <span>
+                {selectedQuality.width && selectedQuality.height
+                  ? `${selectedQuality.width}×${selectedQuality.height}`
+                  : isSelectedAudio && selectedQuality.bitrateKbps
+                    ? `${selectedQuality.bitrateKbps} kbps`
+                    : selectedQuality.resolution}
+              </span>
+              {selectedQuality.codec && (
+                <>
+                  <span className="text-rose-300/35" aria-hidden="true">
+                    ·
+                  </span>
+                  <span>{selectedQuality.codec}</span>
+                </>
+              )}
+              {selectedQuality.fileSizeFormatted && (
+                <>
+                  <span className="text-rose-300/35" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="text-white">{selectedQuality.fileSizeFormatted}</span>
+                </>
+              )}
+              <span className="text-rose-300/35" aria-hidden="true">
+                ·
+              </span>
+              <span className="font-sans text-rose-100/60">
+                {isSelectedAudio
+                  ? 'ID3 tagged audio'
+                  : selectedQuality.hasAudio === false
+                    ? 'Silent video track'
+                    : 'Audio + video'}
+              </span>
+            </div>
+
+            {/* Expandable Hairline Technical File & Stream Breakdown */}
+            <AnimatePresence initial={false}>
+              {showStreamDetails && (
+                <motion.div
+                  initial={{ opacity: 0, y: -6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -4 }}
+                  transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+                  className="mt-3.5 py-3 border-t border-b border-rose-300/15 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs"
+                >
+                  <div>
+                    <span className="text-[11px] text-rose-100/55 block">Container</span>
+                    <span className="font-mono text-white font-medium mt-0.5 block truncate">
+                      {selectedQuality.format.toUpperCase()}
+                      {selectedQuality.codec ? ` · ${selectedQuality.codec}` : ''}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[11px] text-rose-100/55 block">
+                      {isSelectedAudio ? 'Bitrate' : 'Resolution'}
+                    </span>
+                    <span className="font-mono text-white font-medium mt-0.5 block tabular-nums truncate">
+                      {selectedQuality.width && selectedQuality.height
+                        ? `${selectedQuality.width}×${selectedQuality.height}${selectedQuality.fps ? ` @ ${selectedQuality.fps}fps` : ''}`
+                        : isSelectedAudio && selectedQuality.bitrateKbps
+                          ? `${selectedQuality.bitrateKbps} kbps`
+                          : selectedQuality.resolution}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[11px] text-rose-100/55 block">Delivery &amp; Size</span>
+                    <span className="font-mono text-white font-medium mt-0.5 block tabular-nums truncate">
+                      {selectedQuality.fileSizeFormatted || 'Auto'} ·{' '}
+                      {selectedQuality.isNative ? 'Direct' : 'FFmpeg'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[11px] text-rose-100/55 block">Extracted</span>
+                    <span className="font-mono text-white font-medium mt-0.5 block tabular-nums truncate">
+                      {media.extractedAt
+                        ? new Date(media.extractedAt).toLocaleTimeString([], {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })
+                        : 'Live'}
+                      {sourceDomain ? ` · ${sourceDomain}` : ''}
+                    </span>
+                  </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
+
             {/* Open Hairline Stream Quality Matrix (Zero Outer Box) */}
             <div className="mt-5">
               <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
@@ -862,7 +1023,7 @@ export function MediaResultCard({
                     {[
                       { id: 'all' as const, label: `All (${media.qualities.length})` },
                       { id: 'video' as const, label: `Video (${videoCount})` },
-                      { id: 'audio' as const, label: `MP3 (${audioCount})` },
+                      { id: 'audio' as const, label: `Audio (${audioCount})` },
                     ].map((tab) => (
                       <button
                         key={tab.id}
@@ -883,7 +1044,7 @@ export function MediaResultCard({
                 ) : (
                   <span className="text-[11px] text-rose-100/60">
                     {videoCount > 0 && audioCount > 0
-                      ? `${videoCount} verified video${videoCount > 1 ? 's' : ''} + MP3 audio`
+                      ? `${videoCount} verified video${videoCount > 1 ? 's' : ''} + ${audioCount} audio tiers`
                       : videoCount > 0
                         ? 'Silent video (no audio track)'
                         : 'Verified audio track'}
@@ -896,9 +1057,7 @@ export function MediaResultCard({
                   const isSelected = selectedQuality.id === quality.id;
                   const isDownloading = downloadingId === quality.id;
                   const isCompleted = downloadSuccessId === quality.id;
-                  const isAudioRow =
-                    quality.format.toLowerCase() === 'mp3' ||
-                    quality.format.toLowerCase() === 'm4a';
+                  const isAudioRow = quality.format.toLowerCase() === 'mp3';
 
                   return (
                     <div
@@ -981,8 +1140,7 @@ export function MediaResultCard({
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            handleQualitySelect(quality);
-                            handleDownload(quality);
+                            requestNamedDownload(quality);
                           }}
                           className={`flex items-center gap-1.5 px-4 min-h-[38px] rounded-full text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                             isCompleted
@@ -1059,7 +1217,7 @@ export function MediaResultCard({
 
                     <div className="min-w-0">
                       <p className="font-semibold text-white truncate">
-                        Downloading {selectedQuality.label}
+                        Downloading {activeDownloadFilename || selectedQuality.label}
                       </p>
                       <p className="text-[11px] font-mono text-rose-100/65 tabular-nums mt-0.5">
                         {downloadProgress.formattedReceived} / {downloadProgress.formattedTotal}
@@ -1122,12 +1280,7 @@ export function MediaResultCard({
                   <div className="min-w-0">
                     <p className="text-xs font-semibold text-white truncate">
                       Saved {downloadNotification.resolution}{' '}
-                      {downloadNotification.isAudioOnly
-                        ? downloadNotification.filename.toLowerCase().endsWith('.m4a')
-                          ? 'M4A'
-                          : 'MP3'
-                        : 'MP4'}{' '}
-                      to device
+                      {downloadNotification.isAudioOnly ? 'MP3' : 'MP4'} to device
                     </p>
                     <p className="text-[11px] font-mono text-rose-100/65 tabular-nums">
                       {downloadNotification.sizeFormatted} ·{' '}
@@ -1142,13 +1295,7 @@ export function MediaResultCard({
                     className="flex-1 sm:flex-initial flex items-center justify-center gap-1.5 px-4 min-h-[40px] rounded-full bg-gradient-to-r from-rose-500 to-pink-500 hover:from-rose-400 hover:to-pink-400 text-white border border-white/25 text-xs font-semibold transition-colors cursor-pointer"
                   >
                     <Play className="w-3.5 h-3.5 fill-current" />
-                    <span>
-                      {downloadNotification.isAudioOnly
-                        ? downloadNotification.filename.toLowerCase().endsWith('.m4a')
-                          ? 'Play M4A'
-                          : 'Play MP3'
-                        : 'Watch MP4'}
-                    </span>
+                    <span>{downloadNotification.isAudioOnly ? 'Play MP3' : 'Watch MP4'}</span>
                   </button>
                   <a
                     href={downloadNotification.blobUrl}
@@ -1197,8 +1344,8 @@ export function MediaResultCard({
               </div>
               <div className="flex items-center gap-2 shrink-0">
                 <a
-                  href={`/api/download?url=${encodeURIComponent(selectedQuality.url)}${selectedQuality.audioUrl ? `&audioUrl=${encodeURIComponent(selectedQuality.audioUrl)}` : ''}&filename=${encodeURIComponent(`wukong_vid_${selectedQuality.resolution}.${selectedQuality.format}`)}&format=${selectedQuality.format}${isSelectedAudio && selectedQuality.bitrateKbps ? `&bitrate=${selectedQuality.bitrateKbps}k` : ''}${!isSelectedAudio && !selectedQuality.isNative && selectedQuality.targetHeight && selectedQuality.targetHeight <= 720 ? `&scaleHeight=${selectedQuality.targetHeight}` : ''}`}
-                  download
+                  href={`/api/download?url=${encodeURIComponent(selectedQuality.url)}${selectedQuality.audioUrl ? `&audioUrl=${encodeURIComponent(selectedQuality.audioUrl)}` : ''}&filename=${encodeURIComponent(lastChosenFilename || `${suggestBaseFilename(media.title)}.${selectedQuality.format}`)}&format=${selectedQuality.format}${isSelectedAudio && selectedQuality.bitrateKbps ? `&bitrate=${selectedQuality.bitrateKbps}k` : ''}${isSelectedAudio && media.title ? `&title=${encodeURIComponent(media.title)}` : ''}${isSelectedAudio && media.author?.name ? `&artist=${encodeURIComponent(media.author.name)}` : ''}${!isSelectedAudio && !selectedQuality.isNative && selectedQuality.targetHeight && selectedQuality.targetHeight <= 720 ? `&scaleHeight=${selectedQuality.targetHeight}` : ''}`}
+                  download={lastChosenFilename || `${suggestBaseFilename(media.title)}.${selectedQuality.format}`}
                   className="px-3.5 min-h-[34px] inline-flex items-center gap-1.5 rounded-full bg-gradient-to-r from-rose-500 to-pink-500 hover:from-rose-400 hover:to-pink-400 border border-white/25 text-white font-semibold transition-colors"
                 >
                   <Download className="w-3.5 h-3.5" />
@@ -1226,8 +1373,11 @@ export function MediaResultCard({
                   className="flex-1 flex items-center justify-center gap-2 px-6 min-h-[46px] rounded-full font-semibold text-sm bg-gradient-to-r from-rose-500 to-pink-500 text-white border border-white/25"
                 >
                   <span className="font-mono tabular-nums">
-                    Downloading {selectedQuality.resolution} ·{' '}
-                    {downloadProgress?.percentage ? `${downloadProgress.percentage}%` : 'Connecting'}
+                    Downloading{' '}
+                    {isSelectedAudio
+                      ? `${selectedQuality.bitrateKbps || 320} kbps MP3`
+                      : selectedQuality.resolution}{' '}
+                    · {downloadProgress?.percentage ? `${downloadProgress.percentage}%` : 'Connecting'}
                   </span>
                 </button>
                 <button
@@ -1245,7 +1395,7 @@ export function MediaResultCard({
                 <button
                   id="btn-primary-download"
                   type="button"
-                  onClick={() => handleDownload(selectedQuality)}
+                  onClick={() => requestNamedDownload(selectedQuality)}
                   className="flex-1 flex items-center justify-center gap-2 px-6 min-h-[46px] rounded-full font-semibold text-sm bg-gradient-to-r from-rose-500 to-pink-500 hover:from-rose-400 hover:to-pink-400 text-white border border-white/25 transition-colors active:scale-[0.99] cursor-pointer shadow-lg shadow-rose-950/60"
                 >
                   <Download className="w-4 h-4" />
@@ -1256,10 +1406,7 @@ export function MediaResultCard({
                   <button
                     id="btn-quick-download-mp3"
                     type="button"
-                    onClick={() => {
-                      handleQualitySelect(audioQuality);
-                      handleDownload(audioQuality);
-                    }}
+                    onClick={() => requestNamedDownload(audioQuality)}
                     className="flex items-center justify-center gap-2 px-4 min-h-[46px] rounded-full font-semibold text-xs bg-white/[0.06] hover:bg-white/[0.12] text-white border border-rose-300/20 hover:border-rose-400/55 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     <Music className="w-3.5 h-3.5 text-rose-400" />
@@ -1280,7 +1427,7 @@ export function MediaResultCard({
         </div>
       </div>
 
-      {/* Organic Curved Device File Pop-Out Notification */}
+      {/* Crisp Floating Device File Pop-Out Notification */}
       <AnimatePresence>
         {downloadNotification && downloadNotification.open && !previewDownloadedModal && (
           <motion.aside
@@ -1294,7 +1441,7 @@ export function MediaResultCard({
             onMouseEnter={() => setToastPaused(true)}
             onMouseLeave={() => setToastPaused(false)}
             onClick={() => setPreviewDownloadedModal(true)}
-            className="fixed bottom-3 inset-x-3 sm:inset-x-auto sm:right-5 sm:bottom-5 z-50 sm:w-[420px] p-4 rounded-[32px] wk-sheet hover:border-rose-300/60 shadow-[0_24px_60px_-10px_rgba(0,0,0,0.9)] cursor-pointer transition-colors overflow-hidden"
+            className="fixed bottom-3 inset-x-3 sm:inset-x-auto sm:right-5 sm:bottom-5 z-50 sm:w-[430px] p-4 rounded-[26px] wk-popout-toast hover:border-rose-300/55 cursor-pointer transition-colors overflow-hidden"
           >
             {/* Quiet 16s Countdown Hairline */}
             {!toastPaused && (
@@ -1304,13 +1451,13 @@ export function MediaResultCard({
                 initial={{ scaleX: 1 }}
                 animate={{ scaleX: 0 }}
                 transition={{ duration: 16, ease: 'linear' }}
-                className="origin-left absolute top-0 inset-x-8 h-[2px] rounded-full bg-gradient-to-r from-emerald-400 via-rose-400 to-pink-400 opacity-75 pointer-events-none"
+                className="origin-left absolute top-0 inset-x-6 h-[2px] rounded-full bg-gradient-to-r from-emerald-400 via-rose-400 to-pink-400 opacity-80 pointer-events-none"
               />
             )}
 
             <div className="flex items-start gap-3.5">
               {/* Circular Vinyl / Poster Preview Orb */}
-              <div className="relative w-12 h-12 rounded-full bg-[#090409] border border-rose-300/35 flex items-center justify-center shrink-0">
+              <div className="relative w-12 h-12 rounded-full bg-[#090409] border border-rose-300/35 flex items-center justify-center shrink-0 mt-0.5">
                 <div className="w-full h-full rounded-full overflow-hidden flex items-center justify-center">
                   {safeThumbUrl && !hasThumbError ? (
                     <img
@@ -1342,16 +1489,19 @@ export function MediaResultCard({
 
               <div className="flex-1 min-w-0">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-300">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-300 min-w-0">
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                    <span>
+                    <span className="truncate">
                       {downloadNotification.isAudioOnly
-                        ? downloadNotification.filename.toLowerCase().endsWith('.m4a')
-                          ? 'M4A Ready on Device'
-                          : 'MP3 Ready on Device'
+                        ? 'MP3 Ready on Device'
                         : 'MP4 Ready on Device'}
                     </span>
-                  </span>
+                    {toastPaused && (
+                      <span className="text-[10px] font-mono text-rose-200/60 shrink-0">
+                        · Paused
+                      </span>
+                    )}
+                  </div>
                   <button
                     type="button"
                     onClick={(e) => {
@@ -1369,7 +1519,9 @@ export function MediaResultCard({
                   {downloadNotification.title}
                 </h4>
                 <p className="text-[11px] text-rose-100/70 mt-0.5 font-mono tabular-nums truncate">
-                  {downloadNotification.resolution} · {downloadNotification.sizeFormatted} · Saved
+                  {downloadNotification.resolution} · {downloadNotification.sizeFormatted}
+                  {media.durationFormatted ? ` · ${media.durationFormatted}` : ''} ·{' '}
+                  <span className="capitalize font-sans">{downloadNotification.platform}</span>
                 </p>
 
                 <div className="mt-3 flex items-center gap-2">
@@ -1384,11 +1536,7 @@ export function MediaResultCard({
                   >
                     <Play className="w-3.5 h-3.5 fill-current" />
                     <span>
-                      {downloadNotification.isAudioOnly
-                        ? downloadNotification.filename.toLowerCase().endsWith('.m4a')
-                          ? 'Play M4A'
-                          : 'Play MP3'
-                        : 'Watch MP4'}
+                      {downloadNotification.isAudioOnly ? 'Play MP3' : 'Watch MP4'}
                     </span>
                     <ArrowRight className="w-3.5 h-3.5" />
                   </button>
@@ -1398,8 +1546,8 @@ export function MediaResultCard({
                     download={downloadNotification.filename}
                     onClick={(e) => e.stopPropagation()}
                     className="w-10 h-10 flex items-center justify-center rounded-full bg-white/[0.06] hover:bg-white/[0.14] text-white border border-rose-300/20 transition-colors shrink-0"
-                    title="Download file again"
-                    aria-label="Download file again"
+                    title="Save file again"
+                    aria-label="Save file again"
                   >
                     <Download className="w-3.5 h-3.5 text-rose-400" />
                   </a>
@@ -1425,8 +1573,16 @@ export function MediaResultCard({
                     rel="noopener noreferrer"
                     onClick={(e) => e.stopPropagation()}
                     className="w-10 h-10 flex items-center justify-center rounded-full bg-white/[0.06] hover:bg-white/[0.14] text-white border border-rose-300/20 transition-colors shrink-0"
-                    title={downloadNotification.isAudioOnly ? 'Open audio file in new tab' : 'Open MP4 file in new tab'}
-                    aria-label={downloadNotification.isAudioOnly ? 'Open audio file in new tab' : 'Open MP4 file in new tab'}
+                    title={
+                      downloadNotification.isAudioOnly
+                        ? 'Open audio file in new tab'
+                        : 'Open MP4 file in new tab'
+                    }
+                    aria-label={
+                      downloadNotification.isAudioOnly
+                        ? 'Open audio file in new tab'
+                        : 'Open MP4 file in new tab'
+                    }
                   >
                     <ExternalLink className="w-3.5 h-3.5" />
                   </a>
@@ -1438,168 +1594,173 @@ export function MediaResultCard({
       </AnimatePresence>
 
       {/* Local Downloaded File Pop-Out Player Sheet */}
-      <AnimatePresence>
-        {previewDownloadedModal && downloadNotification && (
-          <motion.div
-            id="downloaded-mp4-player-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-label={downloadNotification.title}
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.18 }}
-            onClick={() => setPreviewDownloadedModal(false)}
-            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center sm:p-4 bg-black/80 backdrop-blur-md"
-          >
-            <motion.div
-              initial={{ opacity: 0, y: 28 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: 20 }}
-              transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
-              onClick={(e) => e.stopPropagation()}
-              className="relative w-full max-w-2xl wk-sheet rounded-t-[36px] sm:rounded-[32px] shadow-2xl overflow-hidden flex flex-col max-h-[90dvh] sm:max-h-[88dvh]"
-            >
-              {/* Mobile Sheet Handle */}
-              <div className="sm:hidden pt-3 pb-1 flex justify-center">
-                <div className="w-10 h-1 rounded-full bg-rose-300/35" />
+      {downloadNotification && (
+        <ModalSheet
+          id="downloaded-mp4-player-modal"
+          isOpen={previewDownloadedModal}
+          onClose={() => setPreviewDownloadedModal(false)}
+          maxWidth="2xl"
+          title={downloadNotification.title}
+          subtitle={`Saved locally · ${downloadNotification.resolution} · ${downloadNotification.sizeFormatted}`}
+          closeLabel="Close player"
+          headerEmblem={
+            <div className="w-10 h-10 rounded-full bg-rose-500/15 border border-rose-400/35 flex items-center justify-center text-rose-400 overflow-hidden shrink-0">
+              {safeThumbUrl && !hasThumbError ? (
+                <img
+                  src={safeThumbUrl}
+                  alt={downloadNotification.title}
+                  className="w-full h-full object-cover"
+                  referrerPolicy="no-referrer"
+                />
+              ) : downloadNotification.isAudioOnly ? (
+                <Music className="w-4 h-4 text-rose-400" />
+              ) : (
+                <Film className="w-4 h-4" />
+              )}
+            </div>
+          }
+          headerActions={
+            <>
+              {downloadNotification.canShareFile && (
+                <button
+                  type="button"
+                  onClick={handleShareToDevice}
+                  className="flex items-center gap-1.5 px-3.5 min-h-[36px] rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-white text-xs font-medium border border-rose-300/20 transition-colors cursor-pointer"
+                >
+                  <FolderOpen className="w-3.5 h-3.5 text-pink-400" />
+                  <span className="hidden sm:inline">Open on Device</span>
+                </button>
+              )}
+              <a
+                href={downloadNotification.blobUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center gap-1.5 px-3.5 min-h-[36px] rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-white text-xs font-medium border border-rose-300/20 transition-colors"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">
+                  {downloadNotification.isAudioOnly ? 'Open MP3 Tab' : 'Open MP4 Tab'}
+                </span>
+              </a>
+            </>
+          }
+          footer={
+            <div className="px-5 sm:px-6 py-4 pb-safe flex flex-wrap items-center justify-between gap-3 text-xs">
+              <span className="font-mono text-rose-100/65 truncate max-w-[200px] sm:max-w-xs">
+                {downloadNotification.filename}
+              </span>
+              <div className="flex items-center gap-2 ml-auto">
+                <a
+                  href={downloadNotification.blobUrl}
+                  download={downloadNotification.filename}
+                  className="flex items-center gap-1.5 px-4 min-h-[40px] rounded-full bg-gradient-to-r from-rose-500 to-pink-500 hover:from-rose-400 hover:to-pink-400 text-white border border-white/25 font-semibold transition-colors"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Save to Device</span>
+                </a>
+                <button
+                  id="btn-close-downloaded-modal"
+                  type="button"
+                  onClick={() => setPreviewDownloadedModal(false)}
+                  className="px-4 min-h-[40px] rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-white border border-rose-300/20 font-medium transition-colors cursor-pointer"
+                >
+                  Close
+                </button>
               </div>
-
-              <div className="flex items-center justify-between px-5 sm:px-6 py-4 border-b border-rose-300/15">
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-10 h-10 rounded-full bg-rose-500/15 border border-rose-400/35 flex items-center justify-center text-rose-400 overflow-hidden shrink-0">
-                    {safeThumbUrl && !hasThumbError ? (
-                      <img
-                        src={safeThumbUrl}
-                        alt={downloadNotification.title}
-                        className="w-full h-full object-cover"
-                        referrerPolicy="no-referrer"
-                      />
-                    ) : downloadNotification.isAudioOnly ? (
-                      <Music className="w-4 h-4 text-rose-400" />
-                    ) : (
-                      <Film className="w-4 h-4" />
-                    )}
-                  </div>
-                  <div className="min-w-0">
-                    <h3 className="text-sm font-semibold text-white truncate">
-                      {downloadNotification.title}
-                    </h3>
-                    <p className="text-xs text-rose-100/65 font-mono tabular-nums truncate">
-                      Device file · {downloadNotification.resolution} ·{' '}
-                      {downloadNotification.sizeFormatted}
-                    </p>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2 shrink-0">
-                  {downloadNotification.canShareFile && (
-                    <button
-                      type="button"
-                      onClick={handleShareToDevice}
-                      className="flex items-center gap-1.5 px-3.5 min-h-[36px] rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-white text-xs font-medium border border-rose-300/20 transition-colors cursor-pointer"
-                    >
-                      <FolderOpen className="w-3.5 h-3.5 text-pink-400" />
-                      <span className="hidden sm:inline">Open on Device</span>
-                    </button>
-                  )}
-                  <a
-                    href={downloadNotification.blobUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="flex items-center gap-1.5 px-3.5 min-h-[36px] rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-white text-xs font-medium border border-rose-300/20 transition-colors"
-                  >
-                    <ExternalLink className="w-3.5 h-3.5" />
-                    <span className="hidden sm:inline">
-                      {downloadNotification.isAudioOnly
-                        ? downloadNotification.filename.toLowerCase().endsWith('.m4a')
-                          ? 'Open M4A Tab'
-                          : 'Open MP3 Tab'
-                        : 'Open MP4 Tab'}
-                    </span>
-                  </a>
-                  <button
-                    id="btn-close-downloaded-modal"
-                    type="button"
-                    onClick={() => setPreviewDownloadedModal(false)}
-                    aria-label="Close player"
-                    className="w-9 h-9 flex items-center justify-center rounded-full text-rose-100/60 hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-              </div>
-
-              <div className="p-5 flex items-center justify-center overflow-hidden min-h-[240px] sm:min-h-[320px] max-h-[58dvh]">
-                {downloadNotification.isAudioOnly ? (
-                  <div className="flex flex-col items-center justify-center py-6 text-center w-full">
-                    <div className="relative w-24 h-24 rounded-full p-1.5 bg-[conic-gradient(from_180deg_at_50%_50%,rgba(244,63,94,0.35),rgba(17,7,18,0.95),rgba(236,72,153,0.35),rgba(17,7,18,0.95))] border border-rose-300/40 shadow-[0_0_32px_rgba(244,63,94,0.4)] mb-4 flex items-center justify-center">
-                      <div className="relative w-full h-full rounded-full overflow-hidden bg-[#090409] flex items-center justify-center">
-                        {safeThumbUrl && !hasThumbError ? (
-                          <img
-                            src={safeThumbUrl}
-                            alt={downloadNotification.title}
-                            className="w-full h-full object-cover opacity-85"
-                            referrerPolicy="no-referrer"
-                          />
-                        ) : (
-                          <Music className="w-8 h-8 text-rose-400" />
-                        )}
-                        <span className="absolute w-3.5 h-3.5 rounded-full bg-[#090409] border border-rose-300/60" />
-                      </div>
+            </div>
+          }
+        >
+          <div className="space-y-5">
+            <div className="flex items-center justify-center min-h-[220px] sm:min-h-[280px]">
+              {downloadNotification.isAudioOnly ? (
+                <div className="flex flex-col items-center justify-center py-4 text-center w-full">
+                  <div className="relative w-24 h-24 rounded-full p-1.5 bg-[conic-gradient(from_180deg_at_50%_50%,rgba(244,63,94,0.35),rgba(17,7,18,0.95),rgba(236,72,153,0.35),rgba(17,7,18,0.95))] border border-rose-300/40 shadow-[0_0_32px_rgba(244,63,94,0.4)] mb-4 flex items-center justify-center">
+                    <div className="relative w-full h-full rounded-full overflow-hidden bg-[#090409] flex items-center justify-center">
+                      {safeThumbUrl && !hasThumbError ? (
+                        <img
+                          src={safeThumbUrl}
+                          alt={downloadNotification.title}
+                          className="w-full h-full object-cover opacity-85"
+                          referrerPolicy="no-referrer"
+                        />
+                      ) : (
+                        <Music className="w-8 h-8 text-rose-400" />
+                      )}
+                      <span className="absolute w-3.5 h-3.5 rounded-full bg-[#090409] border border-rose-300/60" />
                     </div>
-                    <h4 className="text-sm font-semibold text-white mb-1">
-                      {downloadNotification.filename.toLowerCase().endsWith('.m4a')
-                        ? 'Downloaded M4A Audio Track'
-                        : 'Downloaded MP3 Audio Track'}
-                    </h4>
-                    <p className="text-[11px] font-mono text-rose-200/75 tabular-nums mb-4">
-                      {downloadNotification.resolution} · {downloadNotification.sizeFormatted}
-                    </p>
-                    <audio
+                  </div>
+                  <h4 className="text-sm font-semibold text-white mb-1">
+                    Downloaded MP3 Audio Track
+                  </h4>
+                  <p className="text-[11px] font-mono text-rose-200/75 tabular-nums mb-4">
+                    {downloadNotification.resolution} · {downloadNotification.sizeFormatted}
+                    {media.durationFormatted ? ` · ${media.durationFormatted}` : ''}
+                  </p>
+                  <div className="w-full max-w-md">
+                    <LunarAudioPlayer
                       src={downloadNotification.blobUrl}
-                      controls
+                      title={downloadNotification.title}
+                      fallbackDurationSeconds={media.durationSeconds}
                       autoPlay
-                      className="w-full max-w-md rounded-full"
                     />
                   </div>
-                ) : (
-                  <video
-                    src={downloadNotification.blobUrl}
-                    controls
-                    autoPlay
-                    playsInline
-                    className="max-h-[54dvh] max-w-full rounded-[24px] object-contain bg-black border border-rose-300/20"
-                  />
-                )}
-              </div>
-
-              <div className="px-5 sm:px-6 py-4 pb-safe border-t border-rose-300/15 flex flex-wrap items-center justify-between gap-3 text-xs">
-                <span className="font-mono text-rose-100/65 truncate max-w-[180px] sm:max-w-xs">
-                  {downloadNotification.filename}
-                </span>
-                <div className="flex items-center gap-2 ml-auto">
-                  <a
-                    href={downloadNotification.blobUrl}
-                    download={downloadNotification.filename}
-                    className="flex items-center gap-1.5 px-4 min-h-[40px] rounded-full bg-gradient-to-r from-rose-500 to-pink-500 hover:from-rose-400 hover:to-pink-400 text-white border border-white/25 font-semibold transition-colors"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>Save to Device</span>
-                  </a>
-                  <button
-                    type="button"
-                    onClick={() => setPreviewDownloadedModal(false)}
-                    className="px-4 min-h-[40px] rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-white border border-rose-300/20 font-medium transition-colors cursor-pointer"
-                  >
-                    Close
-                  </button>
                 </div>
+              ) : (
+                <video
+                  src={downloadNotification.blobUrl}
+                  controls
+                  autoPlay
+                  playsInline
+                  className="max-h-[48dvh] max-w-full rounded-[22px] object-contain bg-black border border-rose-300/20"
+                />
+              )}
+            </div>
+
+            {/* Clean Hairline File Details Grid */}
+            <div className="pt-3 border-t border-rose-300/15 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+              <div>
+                <span className="text-[11px] text-rose-100/55 block">Format</span>
+                <span className="font-mono text-white font-medium mt-0.5 block">
+                  {downloadNotification.isAudioOnly ? 'MP3 Audio' : 'MP4 Video'}
+                </span>
               </div>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+              <div>
+                <span className="text-[11px] text-rose-100/55 block">Quality</span>
+                <span className="font-mono text-white font-medium mt-0.5 block tabular-nums">
+                  {downloadNotification.resolution}
+                </span>
+              </div>
+              <div>
+                <span className="text-[11px] text-rose-100/55 block">Exact Size</span>
+                <span className="font-mono text-emerald-300 font-medium mt-0.5 block tabular-nums">
+                  {downloadNotification.sizeFormatted}
+                </span>
+              </div>
+              <div>
+                <span className="text-[11px] text-rose-100/55 block">Source</span>
+                <span className="text-white font-medium mt-0.5 block capitalize truncate">
+                  {downloadNotification.platform} · {media.author.name}
+                </span>
+              </div>
+            </div>
+          </div>
+        </ModalSheet>
+      )}
+
+      <DownloadNameModal
+        isOpen={Boolean(pendingNameQuality)}
+        onClose={() => setPendingNameQuality(null)}
+        defaultBaseName={suggestBaseFilename(media.title)}
+        format={pendingNameQuality?.format === 'mp3' ? 'mp3' : 'mp4'}
+        qualityLabel={pendingNameQuality?.label || 'Media Download'}
+        fileSizeFormatted={pendingNameQuality?.fileSizeFormatted}
+        onConfirm={(finalFilename, cleanBaseName) => {
+          if (!pendingNameQuality) return;
+          const targetQuality = pendingNameQuality;
+          setPendingNameQuality(null);
+          handleDownload(targetQuality, finalFilename, cleanBaseName);
+        }}
+      />
     </motion.section>
   );
 }

@@ -5,6 +5,7 @@ import {
   validateSafeUrl,
   validateFfmpegRemoteUrl,
   sanitizeFilename,
+  sanitizeId3Metadata,
   sanitizeMediaFormat,
   sanitizeAudioBitrate,
   sanitizeVideoHeight,
@@ -106,7 +107,7 @@ const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'extract_media_streams',
     description:
-      'Resolve a public video/reel/HLS URL into deterministic download links (bestMp4Url, bestMp3Url, bestM4aUrl, oneStepDownloadUrl, curlCommand, qualities). Supports preferred_quality, format_filter, fields projection, and inline verify_ready byte probe.',
+      'Resolve a public video/reel/HLS URL into deterministic MP4 and MP3 download links (bestMp4Url, bestMp3Url, oneStepDownloadUrl, curlCommand, qualities). Supports preferred_quality, format_filter, fields projection, and inline verify_ready byte probe.',
     annotations: {
       title: 'Extract Media Streams',
       readOnlyHint: true,
@@ -124,7 +125,7 @@ const MCP_TOOLS: McpToolDefinition[] = [
         },
         preferred_quality: {
           type: 'string',
-          enum: ['2160p', '1440p', '1080p', '720p', '480p', '360p', 'mp3_320k', 'mp3_192k', 'mp3_128k', 'm4a_256k'],
+          enum: ['2160p', '1440p', '1080p', '720p', '480p', '360p', 'mp3_320k', 'mp3_192k', 'mp3_128k'],
         },
         format_filter: {
           type: 'string',
@@ -155,9 +156,9 @@ const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'extract_audio_mp3',
     description:
-      'Fast 1-call MP3/M4A audio resolver. Converts any public video/reel URL into downloadUrl, oneStepDownloadUrl, curlCommand, and audioTiers.',
+      'Fast 1-call MP3 audio resolver. Converts any public video/reel URL into downloadUrl, oneStepDownloadUrl, curlCommand, and MP3 audioTiers.',
     annotations: {
-      title: 'Extract MP3/M4A Audio',
+      title: 'Extract MP3 Audio',
       readOnlyHint: true,
       destructiveHint: false,
       idempotentHint: false,
@@ -170,7 +171,7 @@ const MCP_TOOLS: McpToolDefinition[] = [
         url: { type: 'string' },
         bitrate: {
           type: 'string',
-          enum: ['320k', '192k', '128k', 'm4a_256k'],
+          enum: ['320k', '192k', '128k'],
           default: '320k',
         },
         verify_ready: {
@@ -200,12 +201,12 @@ const MCP_TOOLS: McpToolDefinition[] = [
         audio_url: { type: 'string' },
         format: {
           type: 'string',
-          enum: ['mp4', 'mp3', 'm4a', 'webm'],
+          enum: ['mp4', 'mp3'],
           default: 'mp4',
         },
         bitrate: {
           type: 'string',
-          enum: ['320k', '192k', '128k', '256k'],
+          enum: ['320k', '192k', '128k'],
         },
         scale_height: {
           type: 'integer',
@@ -238,7 +239,7 @@ const MCP_TOOLS: McpToolDefinition[] = [
         },
         preferred_quality: {
           type: 'string',
-          enum: ['2160p', '1440p', '1080p', '720p', '480p', '360p', 'mp3_320k', 'mp3_192k', 'mp3_128k', 'm4a_256k'],
+          enum: ['2160p', '1440p', '1080p', '720p', '480p', '360p', 'mp3_320k', 'mp3_192k', 'mp3_128k'],
         },
         format_filter: {
           type: 'string',
@@ -255,7 +256,7 @@ const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'verify_download_stream',
     description:
-      'Probe first bytes of /api/download to confirm playable payload and valid MP4/MP3/M4A magic headers (cached 30s).',
+      'Probe first bytes of /api/download to confirm playable payload and valid MP4/MP3 magic headers (cached 30s).',
     annotations: {
       title: 'Verify Stream Headers',
       readOnlyHint: true,
@@ -271,12 +272,12 @@ const MCP_TOOLS: McpToolDefinition[] = [
         audio_url: { type: 'string' },
         format: {
           type: 'string',
-          enum: ['mp4', 'mp3', 'm4a'],
+          enum: ['mp4', 'mp3'],
           default: 'mp4',
         },
         bitrate: {
           type: 'string',
-          enum: ['320k', '192k', '128k', '256k'],
+          enum: ['320k', '192k', '128k'],
         },
         scale_height: {
           type: 'integer',
@@ -312,7 +313,7 @@ const MCP_RESOURCE_TEMPLATES = [
   {
     uriTemplate: 'wukong://extract/{url}',
     name: 'Extract Media by URI',
-    description: 'Directly extract compact downloadable MP4/MP3/M4A links for a URL-encoded public media link.',
+    description: 'Directly extract compact downloadable MP4 and MP3 links for a URL-encoded public media link.',
     mimeType: 'application/json',
   },
 ];
@@ -320,18 +321,18 @@ const MCP_RESOURCE_TEMPLATES = [
 const MCP_PROMPTS = [
   {
     name: 'extract_media_workflow',
-    description: 'Extract downloadable MP4/MP3/M4A links from a public URL.',
+    description: 'Extract downloadable MP4 and MP3 links from a public URL.',
     arguments: [
       { name: 'url', description: 'Public media URL.', required: true },
-      { name: 'preferred_quality', description: '1080p|720p|480p|360p|mp3_320k|m4a_256k', required: false },
+      { name: 'preferred_quality', description: '1080p|720p|480p|360p|mp3_320k|mp3_192k|mp3_128k', required: false },
     ],
   },
   {
     name: 'extract_audio_workflow',
-    description: 'Extract downloadable MP3/M4A audio via extract_audio_mp3.',
+    description: 'Extract downloadable MP3 audio via extract_audio_mp3.',
     arguments: [
       { name: 'url', description: 'Public media URL.', required: true },
-      { name: 'bitrate', description: '320k|192k|128k|m4a_256k', required: false },
+      { name: 'bitrate', description: '320k|192k|128k', required: false },
     ],
   },
   {
@@ -344,9 +345,14 @@ const MCP_PROMPTS = [
 export function buildQualityDownloadLinks(
   origin: string,
   title: string,
-  q: QualityOption
+  q: QualityOption,
+  authorName?: string
 ): { downloadUrl: string; previewUrl: string } {
   const safeBase = sanitizeFilename(title || 'wukong_media', q.format);
+  const cleanTitle = sanitizeId3Metadata(title, 120);
+  const cleanArtist = sanitizeId3Metadata(authorName, 100);
+  const isAudioFmt = q.format === 'mp3';
+
   const params = new URLSearchParams({
     url: q.url,
     format: q.format,
@@ -355,8 +361,14 @@ export function buildQualityDownloadLinks(
   if (q.audioUrl) {
     params.set('audioUrl', q.audioUrl);
   }
-  if ((q.format === 'mp3' || q.format === 'm4a') && q.bitrateKbps) {
+  if (isAudioFmt && q.bitrateKbps) {
     params.set('bitrate', `${q.bitrateKbps}k`);
+  }
+  if (isAudioFmt && cleanTitle) {
+    params.set('title', cleanTitle);
+  }
+  if (isAudioFmt && cleanArtist) {
+    params.set('artist', cleanArtist);
   }
   if (q.format === 'mp4' && q.targetHeight && q.targetHeight <= 720 && !q.isNative) {
     params.set('scaleHeight', String(q.targetHeight));
@@ -370,8 +382,14 @@ export function buildQualityDownloadLinks(
     format: q.format,
   });
   if (q.audioUrl) previewParams.set('audioUrl', q.audioUrl);
-  if ((q.format === 'mp3' || q.format === 'm4a') && q.bitrateKbps) {
+  if (isAudioFmt && q.bitrateKbps) {
     previewParams.set('bitrate', `${q.bitrateKbps}k`);
+  }
+  if (isAudioFmt && cleanTitle) {
+    previewParams.set('title', cleanTitle);
+  }
+  if (isAudioFmt && cleanArtist) {
+    previewParams.set('artist', cleanArtist);
   }
 
   return {
@@ -395,9 +413,6 @@ export function selectRecommendedQuality(
       qualities.find((q) => q.format === 'mp3' && q.bitrateKbps === kbps) ||
       qualities.find((q) => q.format === 'mp3')
     );
-  }
-  if (p === 'm4a' || p.startsWith('m4a_')) {
-    return qualities.find((q) => q.format === 'm4a') || qualities.find((q) => q.format === 'mp3');
   }
   if (p === '4k') {
     return (
@@ -424,14 +439,24 @@ export function buildQuickLinksMap(
   title: string,
   qualities: QualityOption[],
   preferred = '1080p',
-  formatFilter: 'all' | 'video' | 'audio' = 'all'
+  formatFilter: 'all' | 'video' | 'audio' = 'all',
+  authorName?: string
 ): Record<string, string> {
-  const links: Record<string, string> = {
-    oneStep: `${origin}/api/quick-download?url=${encodeURIComponent(originalUrl)}&quality=${encodeURIComponent(preferred)}`,
-  };
+  const hasAudioOptions = qualities.some((q) => q.format === 'mp3');
+  const effectivePreferred =
+    preferred.toLowerCase().startsWith('mp3') && !hasAudioOptions
+      ? formatFilter === 'audio'
+        ? ''
+        : '1080p'
+      : preferred;
+
+  const links: Record<string, string> = {};
+  if (effectivePreferred) {
+    links.oneStep = `${origin}/api/quick-download?url=${encodeURIComponent(originalUrl)}&quality=${encodeURIComponent(effectivePreferred)}`;
+  }
   const findLink = (predicate: (q: QualityOption) => boolean) => {
     const match = qualities.find(predicate);
-    return match ? buildQualityDownloadLinks(origin, title, match).downloadUrl : undefined;
+    return match ? buildQualityDownloadLinks(origin, title, match, authorName).downloadUrl : undefined;
   };
   if (formatFilter !== 'audio') {
     const bestMp4 = findLink((q) => q.format === 'mp4');
@@ -444,22 +469,17 @@ export function buildQuickLinksMap(
     }
   }
   if (formatFilter !== 'video') {
-    const verifiedAudio = qualities.find((q) => q.format === 'mp3' || q.format === 'm4a');
+    const verifiedAudio = qualities.find((q) => q.format === 'mp3');
     if (verifiedAudio) {
       for (const kbps of [320, 192, 128]) {
         const match = qualities.find((q) => q.format === 'mp3' && q.bitrateKbps === kbps);
         links[`mp3_${kbps}k`] = buildQualityDownloadLinks(
           origin,
           title,
-          match || { ...verifiedAudio, format: 'mp3', bitrateKbps: kbps }
+          match || { ...verifiedAudio, format: 'mp3', bitrateKbps: kbps },
+          authorName
         ).downloadUrl;
       }
-      const m4aMatch = qualities.find((q) => q.format === 'm4a');
-      links.m4a_256k = buildQualityDownloadLinks(
-        origin,
-        title,
-        m4aMatch || { ...verifiedAudio, format: 'm4a', bitrateKbps: 256 }
-      ).downloadUrl;
     }
   }
   return links;
@@ -477,7 +497,7 @@ function inspectMagicHeader(bytes: Uint8Array, format: string): { validHeader: b
     const isMpegSync = bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0;
     return { validHeader: isId3 || isMpegSync, headerHex: hex };
   }
-  if (f === 'mp4' || f === 'm4a') {
+  if (f === 'mp4') {
     const isFtyp =
       bytes.length >= 8 &&
       bytes[4] === 0x66 &&
@@ -485,10 +505,6 @@ function inspectMagicHeader(bytes: Uint8Array, format: string): { validHeader: b
       bytes[6] === 0x79 &&
       bytes[7] === 0x70;
     return { validHeader: isFtyp, headerHex: hex };
-  }
-  if (f === 'webm') {
-    const isEbml = bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3;
-    return { validHeader: isEbml, headerHex: hex };
   }
   return { validHeader: bytes.length > 0, headerHex: hex };
 }
@@ -611,7 +627,7 @@ async function callMcpTool(
         supportedPlatforms: ['tiktok', 'instagram', 'facebook', 'twitter', 'reddit', 'vimeo', 'direct'],
         excludedPlatforms: ['youtube'],
         videoQualities: ['2160p', '1440p', '1080p', '720p', '480p', '360p'],
-        audioFormats: ['mp3_320k', 'mp3_192k', 'mp3_128k', 'm4a_256k'],
+        audioFormats: ['mp3_320k', 'mp3_192k', 'mp3_128k'],
         endpoints: {
           mcp: `${origin}/mcp`,
           quickDownload: `${origin}/api/quick-download`,
@@ -671,13 +687,14 @@ async function callMcpTool(
         meta.title,
         meta.qualities,
         preferred || (formatFilter === 'audio' ? 'mp3_320k' : '1080p'),
-        formatFilter
+        formatFilter,
+        meta.author?.name
       );
       const recommended =
         selectRecommendedQuality(
           meta.qualities,
           preferred || (formatFilter === 'audio' ? 'mp3_320k' : undefined)
-        ) || meta.qualities[0];
+        ) || (formatFilter === 'audio' ? undefined : meta.qualities[0]);
       const recommendedLinks = recommended
         ? {
             id: recommended.id,
@@ -685,7 +702,7 @@ async function callMcpTool(
             resolution: recommended.resolution,
             format: recommended.format,
             fileSizeFormatted: recommended.fileSizeFormatted,
-            ...buildQualityDownloadLinks(origin, meta.title, recommended),
+            ...buildQualityDownloadLinks(origin, meta.title, recommended, meta.author?.name),
           }
         : undefined;
 
@@ -699,7 +716,7 @@ async function callMcpTool(
           filename: sanitizeFilename(meta.title || 'wukong_media', recommended.format),
         });
         if (recommended.audioUrl) probeParams.set('audioUrl', recommended.audioUrl);
-        if ((recommended.format === 'mp3' || recommended.format === 'm4a') && recommended.bitrateKbps) {
+        if (recommended.format === 'mp3' && recommended.bitrateKbps) {
           probeParams.set('bitrate', `${recommended.bitrateKbps}k`);
         }
         if (recommended.format === 'mp4' && recommended.targetHeight && recommended.targetHeight <= 720 && !recommended.isNative) {
@@ -718,14 +735,14 @@ async function callMcpTool(
       }
 
       const filteredQualities = meta.qualities.filter((q) => {
-        const isAud = q.format === 'mp3' || q.format === 'm4a';
+        const isAud = q.format === 'mp3';
         if (formatFilter === 'video') return !isAud;
         if (formatFilter === 'audio') return isAud;
         return true;
       });
 
       const tiers = filteredQualities.map((q) => {
-        const links = buildQualityDownloadLinks(origin, meta.title, q);
+        const links = buildQualityDownloadLinks(origin, meta.title, q, meta.author?.name);
         if (compact) {
           return {
             id: q.id,
@@ -744,8 +761,8 @@ async function callMcpTool(
         ? sanitizeFilename(meta.title || 'wukong_media', recommended.format)
         : 'wukong_media.mp4';
 
-      const hasVideo = meta.qualities.some((q) => q.format !== 'mp3' && q.format !== 'm4a');
-      const hasAudio = meta.qualities.some((q) => q.format === 'mp3' || q.format === 'm4a' || q.hasAudio !== false);
+      const hasVideo = meta.qualities.some((q) => q.format !== 'mp3');
+      const hasAudio = meta.qualities.some((q) => q.format === 'mp3' || q.hasAudio !== false);
 
       const fullPayload: Record<string, unknown> = {
         id: meta.id,
@@ -762,7 +779,6 @@ async function callMcpTool(
         ...(quickLinks.mp4_480p ? { best480pUrl: quickLinks.mp4_480p } : {}),
         ...(quickLinks.mp4_360p ? { best360pUrl: quickLinks.mp4_360p } : {}),
         bestMp3Url: quickLinks.mp3_320k,
-        bestM4aUrl: quickLinks.m4a_256k,
         oneStepDownloadUrl: quickLinks.oneStep,
         curlCommand: recommendedLinks
           ? `curl -L "${recommendedLinks.downloadUrl}" -o "${recFile}"`
@@ -788,7 +804,9 @@ async function callMcpTool(
       }
 
       const rawBitrate = typeof args.bitrate === 'string' ? args.bitrate.trim().toLowerCase() : '320k';
-      const preferredPreset = rawBitrate === 'm4a_256k' ? 'm4a_256k' : `mp3_${rawBitrate.replace('mp3_', '')}`;
+      const normalizedBr = rawBitrate.replace('mp3_', '');
+      const validBr = normalizedBr === '192k' || normalizedBr === '128k' ? normalizedBr : '320k';
+      const preferredPreset = `mp3_${validBr}`;
       const cookies = typeof args.cookies === 'string' ? args.cookies : undefined;
       const extracted = await adapterManager.extract(targetUrl, cookies);
       if (!extracted.success || !extracted.data) {
@@ -798,14 +816,14 @@ async function callMcpTool(
       const meta = extracted.data;
       const chosen =
         selectRecommendedQuality(meta.qualities, preferredPreset) ||
-        meta.qualities.find((q) => q.format === 'mp3' || q.format === 'm4a');
+        meta.qualities.find((q) => q.format === 'mp3');
       if (!chosen) {
-        return fail('No audio stream could be extracted for this URL.');
+        return fail('This video has no downloadable MP3 audio track.');
       }
 
-      const links = buildQualityDownloadLinks(origin, meta.title, chosen);
+      const links = buildQualityDownloadLinks(origin, meta.title, chosen, meta.author?.name);
       const oneStepUrl = `${origin}/api/quick-download?url=${encodeURIComponent(targetUrl)}&quality=${encodeURIComponent(preferredPreset)}`;
-      const safeFile = sanitizeFilename(meta.title || 'wukong_audio', chosen.format);
+      const safeFile = sanitizeFilename(meta.title || 'wukong_audio', 'mp3');
 
       let verifiedStatus:
         | { ready: boolean; bytesProbed?: number; contentType?: string; validHeader?: boolean; cached?: boolean }
@@ -813,7 +831,7 @@ async function callMcpTool(
       if (args.verify_ready === true) {
         const probeParams = new URLSearchParams({
           url: chosen.url,
-          format: chosen.format,
+          format: 'mp3',
           filename: safeFile,
         });
         if (chosen.audioUrl) probeParams.set('audioUrl', chosen.audioUrl);
@@ -831,14 +849,14 @@ async function callMcpTool(
       }
 
       const audioTiers = meta.qualities
-        .filter((q) => q.format === 'mp3' || q.format === 'm4a')
+        .filter((q) => q.format === 'mp3')
         .map((q) => ({
           id: q.id,
           label: q.label,
           format: q.format,
           bitrateKbps: q.bitrateKbps,
           fileSizeFormatted: q.fileSizeFormatted,
-          ...buildQualityDownloadLinks(origin, meta.title, q),
+          ...buildQualityDownloadLinks(origin, meta.title, q, meta.author?.name),
         }));
 
       return ok({
@@ -849,6 +867,7 @@ async function callMcpTool(
         format: chosen.format,
         bitrateKbps: chosen.bitrateKbps || 320,
         filename: safeFile,
+        bestMp3Url: links.downloadUrl,
         downloadUrl: links.downloadUrl,
         previewUrl: links.previewUrl,
         oneStepDownloadUrl: oneStepUrl,
@@ -881,10 +900,13 @@ async function callMcpTool(
         }
       }
 
-      const format = sanitizeMediaFormat(typeof args.format === 'string' ? args.format : 'mp4') || 'mp4';
+      const format = sanitizeMediaFormat(typeof args.format === 'string' ? args.format : 'mp4');
+      if (!format) {
+        return fail('Unsupported format requested. Only "mp4" and "mp3" are allowed.');
+      }
       const bitrate =
-        format === 'mp3' || format === 'm4a'
-          ? sanitizeAudioBitrate(typeof args.bitrate === 'string' ? args.bitrate : undefined, format === 'm4a' ? '256k' : '320k')
+        format === 'mp3'
+          ? sanitizeAudioBitrate(typeof args.bitrate === 'string' ? args.bitrate : undefined, '320k')
           : undefined;
       const scaleHeight =
         format === 'mp4' && args.scale_height !== undefined
@@ -954,7 +976,8 @@ async function callMcpTool(
             meta.title,
             meta.qualities,
             preferred || (formatFilter === 'audio' ? 'mp3_320k' : '1080p'),
-            formatFilter
+            formatFilter,
+            meta.author?.name
           );
           const row: Record<string, unknown> = {
             url: cleanUrl,
@@ -964,10 +987,9 @@ async function callMcpTool(
             durationFormatted: meta.durationFormatted,
             bestMp4Url: quickLinks.bestMp4,
             bestMp3Url: quickLinks.mp3_320k,
-            bestM4aUrl: quickLinks.m4a_256k,
             oneStepDownloadUrl: quickLinks.oneStep,
             quickLinks,
-            recommended: rec ? { id: rec.id, label: rec.label, format: rec.format, ...buildQualityDownloadLinks(origin, meta.title, rec) } : undefined,
+            recommended: rec ? { id: rec.id, label: rec.label, format: rec.format, ...buildQualityDownloadLinks(origin, meta.title, rec, meta.author?.name) } : undefined,
             qualitiesCount: meta.qualities.length,
           };
           return projectFields(row, args.fields);
@@ -996,7 +1018,10 @@ async function callMcpTool(
         return fail(safe.error || 'Forbidden stream URL.');
       }
 
-      const format = sanitizeMediaFormat(typeof args.format === 'string' ? args.format : 'mp4') || 'mp4';
+      const format = sanitizeMediaFormat(typeof args.format === 'string' ? args.format : 'mp4');
+      if (!format) {
+        return fail('Unsupported format requested. Only "mp4" and "mp3" are allowed.');
+      }
       const params = new URLSearchParams({
         url: streamUrl,
         format,
@@ -1006,7 +1031,7 @@ async function callMcpTool(
         params.set('audioUrl', args.audio_url.trim());
       }
       if (typeof args.bitrate === 'string') {
-        params.set('bitrate', sanitizeAudioBitrate(args.bitrate, format === 'm4a' ? '256k' : '320k'));
+        params.set('bitrate', sanitizeAudioBitrate(args.bitrate, '320k'));
       }
       if (args.scale_height !== undefined) {
         const sh = sanitizeVideoHeight(String(args.scale_height));
@@ -1075,7 +1100,7 @@ async function handleJsonRpcMessage(
           },
           serverInfo: SERVER_INFO,
           instructions:
-            'MACHINE_CONTRACT: WuKong-Vid MCP v1.4.0 extracts deterministic MP4 (2160p-360p) and MP3/M4A download URLs for public TikTok, Instagram, Facebook, X, Reddit, Vimeo, and direct video/HLS links (YouTube excluded -> HTTP 400). Workflow: inspect_url_platform(url) for zero-latency preflight, or call extract_media_streams(url, compact=true), extract_audio_mp3(url), or batch_extract_media(urls). Pass fields=["bestMp4Url","bestMp3Url","title"] for minimal tokens.',
+            'MACHINE_CONTRACT: WuKong-Vid MCP v1.4.0 extracts deterministic MP4 (2160p-360p) and MP3 (320k/192k/128k) download URLs for public TikTok, Instagram, Facebook, X, Reddit, Vimeo, and direct video/HLS links (YouTube excluded -> HTTP 400). Workflow: inspect_url_platform(url) for zero-latency preflight, or call extract_media_streams(url, compact=true), extract_audio_mp3(url), or batch_extract_media(urls). Pass fields=["bestMp4Url","bestMp3Url","title"] for minimal tokens.',
         },
       };
     }
@@ -1160,7 +1185,7 @@ async function handleJsonRpcMessage(
           version: SERVER_INFO.version,
           supportedPlatforms: ['tiktok', 'instagram', 'facebook', 'twitter', 'reddit', 'vimeo', 'direct'],
           excludedPlatforms: ['youtube'],
-          qualities: ['2160p', '1440p', '1080p', '720p', '480p', '360p', 'mp3_320k', 'mp3_192k', 'mp3_128k', 'm4a_256k'],
+          qualities: ['2160p', '1440p', '1080p', '720p', '480p', '360p', 'mp3_320k', 'mp3_192k', 'mp3_128k'],
           mcpEndpoint: `${origin}/mcp`,
         };
         return {
@@ -1192,9 +1217,9 @@ async function handleJsonRpcMessage(
       const argVal = typeof params.argument?.value === 'string' ? params.argument.value.toLowerCase().trim() : '';
       const pool =
         argName === 'bitrate'
-          ? ['320k', '192k', '128k', 'm4a_256k']
+          ? ['320k', '192k', '128k']
           : argName === 'preferred_quality'
-            ? ['2160p', '1440p', '1080p', '720p', '480p', '360p', 'mp3_320k', 'mp3_192k', 'mp3_128k', 'm4a_256k']
+            ? ['2160p', '1440p', '1080p', '720p', '480p', '360p', 'mp3_320k', 'mp3_192k', 'mp3_128k']
             : [];
       const values = pool.filter((item) => item.toLowerCase().startsWith(argVal));
       return {
@@ -1247,7 +1272,7 @@ async function handleJsonRpcMessage(
           jsonrpc: '2.0',
           id,
           result: {
-            description: 'Extract MP3/M4A audio.',
+            description: 'Extract MP3 audio.',
             messages: [
               {
                 role: 'user',
@@ -1298,6 +1323,7 @@ async function handleJsonRpcMessage(
 export function createMcpHandlers(resolvePublicOrigin: (req: Request) => string, localPort: number) {
   const handlePost = async (req: Request, res: Response) => {
     const origin = resolvePublicOrigin(req);
+    const effectiveLocalPort = req.socket?.localPort || localPort;
     const body = req.body;
 
     if (!body || (typeof body !== 'object' && !Array.isArray(body))) {
@@ -1316,11 +1342,11 @@ export function createMcpHandlers(resolvePublicOrigin: (req: Request) => string,
     let responsePayload: JsonRpcResponse | JsonRpcResponse[] | null = null;
     if (Array.isArray(body)) {
       const results = (
-        await Promise.all(body.map((item) => handleJsonRpcMessage(item, origin, localPort)))
+        await Promise.all(body.map((item) => handleJsonRpcMessage(item, origin, effectiveLocalPort)))
       ).filter((r): r is JsonRpcResponse => r !== null);
       responsePayload = results.length > 0 ? results : null;
     } else {
-      responsePayload = await handleJsonRpcMessage(body as JsonRpcRequest, origin, localPort);
+      responsePayload = await handleJsonRpcMessage(body as JsonRpcRequest, origin, effectiveLocalPort);
     }
 
     if (responsePayload === null) {

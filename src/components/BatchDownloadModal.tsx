@@ -1,7 +1,6 @@
 import { useState, useRef, useEffect } from 'react';
 import {
   Layers,
-  X,
   Play,
   Loader2,
   CheckCircle2,
@@ -10,9 +9,14 @@ import {
   Trash2,
   Square,
   ExternalLink,
+  RotateCw,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { MediaMetadata, DownloadHistoryItem } from '../types';
+import { MediaMetadata, QualityOption, DownloadHistoryItem } from '../types';
+import { LunarAudioPlayer } from './LunarAudioPlayer';
+import { ModalSheet } from './ModalSheet';
+import { PlatformIcon } from './PlatformIcon';
+import { DownloadNameModal, suggestBaseFilename } from './DownloadNameModal';
 
 interface BatchItem {
   id: string;
@@ -26,7 +30,7 @@ interface BatchItem {
   completedBlobUrl?: string;
   completedTitle?: string;
   completedResolution?: string;
-  completedFormat?: 'mp3' | 'm4a' | 'mp4';
+  completedFormat?: 'mp3' | 'mp4';
 }
 
 interface BatchDownloadModalProps {
@@ -53,7 +57,12 @@ export function BatchDownloadModal({
     title: string;
     blobUrl: string;
     resolution: string;
-    format: 'mp3' | 'm4a' | 'mp4';
+    format: 'mp3' | 'mp4';
+  } | null>(null);
+  const [pendingRenameItem, setPendingRenameItem] = useState<{
+    itemId: string;
+    media: MediaMetadata;
+    quality: QualityOption;
   } | null>(null);
   const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
   const createdBlobsRef = useRef<string[]>([]);
@@ -74,21 +83,6 @@ export function BatchDownloadModal({
       revokeBatchBlobs();
     };
   }, []);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        if (activeWatchItem) {
-          setActiveWatchItem(null);
-        } else {
-          onClose();
-        }
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [isOpen, activeWatchItem, onClose]);
 
   const parsedUrlCount = rawText
     .split('\n')
@@ -168,6 +162,42 @@ export function BatchDownloadModal({
     setIsProcessing(false);
   };
 
+  const handleRetrySingleUrl = async (itemId: string, url: string) => {
+    setItems((prev) =>
+      prev.map((it) => (it.id === itemId ? { ...it, status: 'analyzing', error: undefined } : it))
+    );
+    try {
+      const res = await fetch('/api/analyze', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url }),
+      });
+      if (res.ok) {
+        const data: MediaMetadata = await res.json();
+        setItems((prev) =>
+          prev.map((it) => (it.id === itemId ? { ...it, status: 'ready', media: data } : it))
+        );
+      } else {
+        const errJson = await res.json().catch(() => ({}));
+        setItems((prev) =>
+          prev.map((it) =>
+            it.id === itemId
+              ? { ...it, status: 'error', error: errJson.error || 'Failed to extract media' }
+              : it
+          )
+        );
+      }
+    } catch (err: any) {
+      setItems((prev) =>
+        prev.map((it) =>
+          it.id === itemId
+            ? { ...it, status: 'error', error: err?.message || 'Network error' }
+            : it
+        )
+      );
+    }
+  };
+
   const handleCancelBatchItem = (itemId: string) => {
     const controller = abortControllersRef.current.get(itemId);
     if (controller) {
@@ -183,19 +213,46 @@ export function BatchDownloadModal({
     );
   };
 
-  const handleDownloadItem = async (itemId: string, media: MediaMetadata) => {
-    const quality =
-      preferredResolution === 'mp3'
-        ? media.qualities.find((q) => q.format === 'mp3' || q.format === 'm4a') ||
-          media.qualities[0]
-        : (preferredResolution !== 'best'
-            ? media.qualities.find((q) =>
-                q.resolution.toLowerCase().includes(preferredResolution.toLowerCase())
-              )
-            : undefined) ||
-          media.qualities.find((q) => q.format !== 'mp3' && q.format !== 'm4a') ||
-          media.qualities[0];
-    if (!quality) return;
+  const resolveBatchQuality = (media: MediaMetadata): QualityOption | null => {
+    if (preferredResolution === 'mp3') {
+      return media.qualities.find((q) => q.format === 'mp3') || null;
+    }
+    return (
+      (preferredResolution !== 'best'
+        ? media.qualities.find((q) =>
+            q.resolution.toLowerCase().includes(preferredResolution.toLowerCase())
+          )
+        : undefined) ||
+      media.qualities.find((q) => q.format !== 'mp3') ||
+      media.qualities[0] ||
+      null
+    );
+  };
+
+  const handleDownloadItem = async (
+    itemId: string,
+    media: MediaMetadata,
+    customFilename?: string,
+    customBaseName?: string
+  ) => {
+    const quality = resolveBatchQuality(media);
+    if (!quality) {
+      setItems((prev) =>
+        prev.map((it) =>
+          it.id === itemId
+            ? {
+                ...it,
+                downloadState: 'error',
+                error:
+                  preferredResolution === 'mp3'
+                    ? 'No audio track found for MP3 conversion'
+                    : 'No downloadable stream found',
+              }
+            : it
+        )
+      );
+      return;
+    }
 
     const existing = abortControllersRef.current.get(itemId);
     if (existing) existing.abort();
@@ -203,18 +260,18 @@ export function BatchDownloadModal({
     const controller = new AbortController();
     abortControllersRef.current.set(itemId, controller);
 
-    const cleanTitle =
-      (media.title || 'media')
-        .replace(/[^a-zA-Z0-9_-]/g, '_')
-        .replace(/_+/g, '_')
-        .replace(/^_+|_+$/g, '')
-        .slice(0, 40) || 'batch_video';
     const rawFmt = quality.format.toLowerCase();
-    const isAudioFormat = rawFmt === 'mp3' || rawFmt === 'm4a';
-    const fileExt: 'mp3' | 'm4a' | 'mp4' =
-      rawFmt === 'mp3' ? 'mp3' : rawFmt === 'm4a' ? 'm4a' : 'mp4';
-    const downloadExt = rawFmt === 'webm' ? 'webm' : fileExt;
-    const filename = `${cleanTitle}_${isAudioFormat && quality.bitrateKbps ? `${quality.bitrateKbps}kbps` : quality.resolution}.${downloadExt}`;
+    const isAudioFormat = rawFmt === 'mp3';
+    const fileExt: 'mp3' | 'mp4' = isAudioFormat ? 'mp3' : 'mp4';
+    const downloadExt = fileExt;
+    const displayRes = isAudioFormat
+      ? quality.bitrateKbps
+        ? `${quality.bitrateKbps} kbps`
+        : '320 kbps'
+      : quality.resolution;
+    const defaultBase = suggestBaseFilename(media.title);
+    const filename = customFilename || `${defaultBase}.${downloadExt}`;
+    const displayTitle = customBaseName || media.title;
     const audioParam = quality.audioUrl ? `&audioUrl=${encodeURIComponent(quality.audioUrl)}` : '';
     const sizeParam = quality.fileSizeBytes ? `&fileSizeBytes=${quality.fileSizeBytes}` : '';
     const scaleParam =
@@ -223,7 +280,11 @@ export function BatchDownloadModal({
         : '';
     const bitrateParam =
       isAudioFormat && quality.bitrateKbps ? `&bitrate=${quality.bitrateKbps}k` : '';
-    const endpoint = `/api/download?url=${encodeURIComponent(quality.url)}${audioParam}&filename=${encodeURIComponent(filename)}&format=${downloadExt}&resolution=${quality.resolution}${sizeParam}${scaleParam}${bitrateParam}`;
+    const titleMetaParam =
+      isAudioFormat && media.title ? `&title=${encodeURIComponent(media.title)}` : '';
+    const artistMetaParam =
+      isAudioFormat && media.author?.name ? `&artist=${encodeURIComponent(media.author.name)}` : '';
+    const endpoint = `/api/download?url=${encodeURIComponent(quality.url)}${audioParam}&filename=${encodeURIComponent(filename)}&format=${downloadExt}&resolution=${quality.resolution}${sizeParam}${scaleParam}${bitrateParam}${titleMetaParam}${artistMetaParam}`;
 
     setItems((prev) =>
       prev.map((it) =>
@@ -290,14 +351,7 @@ export function BatchDownloadModal({
         throw new Error('Received empty stream from server');
       }
 
-      const mimeType =
-        downloadExt === 'mp3'
-          ? 'audio/mpeg'
-          : downloadExt === 'm4a'
-            ? 'audio/mp4'
-            : downloadExt === 'webm'
-              ? 'video/webm'
-              : 'video/mp4';
+      const mimeType = downloadExt === 'mp3' ? 'audio/mpeg' : 'video/mp4';
       const blob = new Blob(chunks, { type: mimeType });
       const blobUrl = window.URL.createObjectURL(blob);
       createdBlobsRef.current.push(blobUrl);
@@ -313,8 +367,8 @@ export function BatchDownloadModal({
                 downloadProgress: 100,
                 downloadSpeed: 'Saved',
                 completedBlobUrl: blobUrl,
-                completedTitle: media.title,
-                completedResolution: quality.resolution,
+                completedTitle: displayTitle,
+                completedResolution: displayRes,
                 completedFormat: fileExt,
               }
             : it
@@ -323,16 +377,19 @@ export function BatchDownloadModal({
 
       onSaveHistory?.({
         id: `${media.id}_${Date.now()}`,
-        title: media.title,
+        title: displayTitle,
         platform: media.platform,
         thumbnailUrl: media.thumbnailUrl,
         qualityLabel: quality.label,
         resolution: quality.resolution,
         format: quality.format,
         url: quality.url,
+        audioUrl: quality.audioUrl,
+        bitrateKbps: quality.bitrateKbps,
         downloadedAt: Date.now(),
         authorName: media.author.name,
         fileSizeFormatted: quality.fileSizeFormatted,
+        savedFilename: filename,
       });
 
       const a = document.createElement('a');
@@ -375,347 +432,372 @@ export function BatchDownloadModal({
     );
   };
 
-  return (
-    <AnimatePresence>
-      {isOpen && (
-        <motion.div
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: 0.18 }}
-          onClick={onClose}
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center sm:p-4 bg-black/80 backdrop-blur-md"
-        >
-          <motion.div
-            initial={{ opacity: 0, y: 36, scale: 0.98 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 24, scale: 0.98 }}
-            transition={{ type: 'spring', stiffness: 380, damping: 32 }}
-            onClick={(e) => e.stopPropagation()}
-            role="dialog"
-            aria-modal="true"
-            aria-label="Batch URL Queue"
-            className="relative w-full max-w-3xl max-h-[90dvh] sm:max-h-[88dvh] wk-sheet rounded-t-[36px] sm:rounded-[32px] shadow-2xl flex flex-col overflow-hidden"
-          >
-            {/* Mobile Sheet Handle */}
-            <div className="sm:hidden pt-3 pb-1 flex justify-center">
-              <div className="w-10 h-1 rounded-full bg-rose-300/35" />
-            </div>
+  const readyCount = items.filter((it) => it.status === 'ready').length;
+  const savedCount = items.filter((it) => it.downloadState === 'completed').length;
 
-            {/* Header */}
-            <div className="flex items-center justify-between px-5 sm:px-6 py-4 border-b border-rose-300/15">
-              <div className="flex items-center gap-3 min-w-0">
-                <Layers className="w-5 h-5 text-rose-400 shrink-0" />
-                <div className="min-w-0">
-                  <h3 className="font-display font-semibold text-base text-white truncate">
-                    Batch Extraction Queue
-                  </h3>
-                  <p className="text-xs text-rose-100/65 truncate">
-                    Paste multiple links (one per line) to extract in sequence
-                  </p>
-                </div>
+  return (
+    <>
+    <ModalSheet
+      isOpen={isOpen}
+      onClose={onClose}
+      maxWidth="3xl"
+      title="Batch Extraction Queue"
+      subtitle={`Preset: ${preferredResolution.toUpperCase()} · ${
+        items.length > 0
+          ? `${items.length} queued · ${readyCount} ready · ${savedCount} saved`
+          : 'Paste multiple links (one per line) to extract in sequence'
+      }`}
+      icon={<Layers className="w-4 h-4 text-rose-400" />}
+      closeLabel="Close batch queue"
+      onEscapeOverride={() => {
+        if (pendingRenameItem) {
+          setPendingRenameItem(null);
+          return true;
+        }
+        if (activeWatchItem) {
+          setActiveWatchItem(null);
+          return true;
+        }
+        return false;
+      }}
+      bodyClassName="p-0"
+      footer={
+        readyCount > 0 ? (
+          <div className="px-5 sm:px-6 py-4 pb-safe flex items-center justify-between gap-4">
+            <span className="text-xs text-rose-100/70 font-mono tabular-nums">
+              {readyCount} ready · {savedCount} saved
+            </span>
+            <button
+              type="button"
+              onClick={handleDownloadAllReady}
+              className="flex items-center gap-2 px-5 min-h-[42px] rounded-full text-xs font-semibold bg-gradient-to-r from-rose-500 to-pink-500 hover:from-rose-400 hover:to-pink-400 text-white border border-white/25 transition-colors cursor-pointer"
+            >
+              <Download className="w-4 h-4" />
+              <span>Download All Ready</span>
+            </button>
+          </div>
+        ) : undefined
+      }
+    >
+      {/* Inline Media Player */}
+      <AnimatePresence>
+        {activeWatchItem && (
+          <motion.div
+            initial={{ opacity: 0, y: -8 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -6 }}
+            transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+            className="p-5 sm:px-6 border-b border-rose-300/15 bg-black/35 space-y-3"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-white truncate">
+                  {activeWatchItem.title}
+                </p>
+                <p className="text-[11px] font-mono text-emerald-400 tabular-nums">
+                  Local {activeWatchItem.format.toUpperCase()} · {activeWatchItem.resolution}
+                </p>
               </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <a
+                  href={activeWatchItem.blobUrl}
+                  download={`${activeWatchItem.title.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40) || 'wukong_vid'}_${activeWatchItem.resolution}.${activeWatchItem.format}`}
+                  className="flex items-center gap-1.5 px-3.5 min-h-[36px] rounded-full bg-gradient-to-r from-rose-500 to-pink-500 hover:from-rose-400 hover:to-pink-400 border border-white/25 text-xs font-semibold text-white transition-colors"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Save</span>
+                </a>
+                <a
+                  href={activeWatchItem.blobUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex items-center gap-1 px-3.5 min-h-[36px] rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-rose-300/20 text-xs text-white transition-colors"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>New Tab</span>
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setActiveWatchItem(null)}
+                  className="px-3.5 min-h-[36px] rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-rose-300/20 text-xs text-white cursor-pointer"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+            {activeWatchItem.format === 'mp3' ? (
+              <div className="py-1.5">
+                <LunarAudioPlayer
+                  src={activeWatchItem.blobUrl}
+                  title={activeWatchItem.title}
+                  autoPlay
+                  compact
+                />
+              </div>
+            ) : (
+              <video
+                src={activeWatchItem.blobUrl}
+                controls
+                autoPlay
+                playsInline
+                className="w-full max-h-[220px] sm:max-h-[240px] rounded-[22px] bg-black object-contain border border-rose-300/15"
+              />
+            )}
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Open Input Area */}
+      <div className="p-5 sm:px-6 border-b border-rose-300/15 space-y-3">
+        <textarea
+          value={rawText}
+          onChange={(e) => setRawText(e.target.value)}
+          placeholder="https://www.tiktok.com/@user/video/...&#10;https://www.instagram.com/reel/...&#10;https://example.com/video.mp4"
+          rows={3}
+          className="w-full bg-white/[0.04] border border-rose-300/20 rounded-[20px] p-4 text-xs text-white placeholder-rose-100/40 focus:outline-none focus:border-rose-400 font-mono"
+        />
+
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={handleParseUrls}
+              disabled={parsedUrlCount === 0 || isProcessing}
+              className="px-4 min-h-[40px] rounded-full text-xs font-semibold bg-white/[0.06] hover:bg-white/[0.12] text-white border border-rose-300/20 disabled:opacity-40 transition-colors whitespace-nowrap cursor-pointer"
+            >
+              Load Queue ({parsedUrlCount})
+            </button>
+
+            {!rawText.trim() && (
               <button
                 type="button"
-                onClick={onClose}
-                aria-label="Close batch queue"
-                className="w-9 h-9 rounded-full flex items-center justify-center text-rose-100/60 hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer shrink-0"
+                onClick={loadSampleBatch}
+                className="py-2 text-xs text-rose-100/65 hover:text-white underline underline-offset-4 decoration-rose-300/35 cursor-pointer"
               >
-                <X className="w-4 h-4" />
+                Insert samples
+              </button>
+            )}
+          </div>
+
+          {items.length > 0 && (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  abortControllersRef.current.forEach((ctrl) => ctrl.abort());
+                  abortControllersRef.current.clear();
+                  revokeBatchBlobs();
+                  setItems([]);
+                  setRawText('');
+                  setActiveWatchItem(null);
+                }}
+                className="w-10 h-10 flex items-center justify-center rounded-full bg-white/[0.06] hover:bg-red-500/15 text-rose-100/65 hover:text-red-400 border border-rose-300/20 transition-colors cursor-pointer"
+                title="Clear queue"
+                aria-label="Clear queue"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={handleStartBatchAnalysis}
+                disabled={isProcessing}
+                className="flex items-center gap-1.5 px-5 min-h-[40px] rounded-full text-xs font-semibold bg-gradient-to-r from-rose-500 to-pink-500 hover:from-rose-400 hover:to-pink-400 text-white border border-white/25 disabled:opacity-40 transition-colors whitespace-nowrap cursor-pointer"
+              >
+                {isProcessing ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Play className="w-3.5 h-3.5 fill-current" />
+                )}
+                <span>{isProcessing ? 'Analyzing...' : 'Analyze All'}</span>
               </button>
             </div>
+          )}
+        </div>
+      </div>
 
-            {/* Inline Media Player */}
-            <AnimatePresence>
-              {activeWatchItem && (
-                <motion.div
-                  initial={{ opacity: 0, height: 0 }}
-                  animate={{ opacity: 1, height: 'auto' }}
-                  exit={{ opacity: 0, height: 0 }}
-                  className="p-5 border-b border-rose-300/15 bg-black/30 space-y-3 overflow-hidden"
-                >
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="min-w-0">
-                      <p className="text-xs font-semibold text-white truncate">
-                        {activeWatchItem.title}
-                      </p>
-                      <p className="text-[11px] font-mono text-emerald-400">
-                        Local {activeWatchItem.format.toUpperCase()} · {activeWatchItem.resolution}
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <a
-                        href={activeWatchItem.blobUrl}
-                        download={`${activeWatchItem.title.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40) || 'wukong_vid'}_${activeWatchItem.resolution}.${activeWatchItem.format}`}
-                        className="flex items-center gap-1.5 px-3.5 min-h-[36px] rounded-full bg-gradient-to-r from-rose-500 to-pink-500 hover:from-rose-400 hover:to-pink-400 border border-white/25 text-xs font-semibold text-white transition-colors"
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                        <span>Save</span>
-                      </a>
-                      <a
-                        href={activeWatchItem.blobUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="flex items-center gap-1 px-3.5 min-h-[36px] rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-rose-300/20 text-xs text-white transition-colors"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                        <span>New Tab</span>
-                      </a>
-                      <button
-                        type="button"
-                        onClick={() => setActiveWatchItem(null)}
-                        className="px-3.5 min-h-[36px] rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-rose-300/20 text-xs text-white cursor-pointer"
-                      >
-                        Close
-                      </button>
-                    </div>
-                  </div>
-                  {activeWatchItem.format === 'mp3' || activeWatchItem.format === 'm4a' ? (
-                    <div className="py-3">
-                      <audio
-                        src={activeWatchItem.blobUrl}
-                        controls
-                        autoPlay
-                        className="w-full rounded-full"
-                      />
-                    </div>
-                  ) : (
-                    <video
-                      src={activeWatchItem.blobUrl}
-                      controls
-                      autoPlay
-                      playsInline
-                      className="w-full max-h-[220px] sm:max-h-[240px] rounded-[24px] bg-black object-contain border border-rose-300/15"
+      {/* Open Hairline Queue Items */}
+      <div className="px-5 sm:px-6 pb-4">
+        {items.length === 0 ? (
+          <div className="text-center py-10 text-rose-100/60 text-xs space-y-1">
+            <p className="text-sm font-medium text-white">Queue is empty</p>
+            <p>Paste one or more video URLs above and click Load Queue.</p>
+          </div>
+        ) : (
+          <div className="divide-y divide-rose-300/15">
+            {items.map((item, idx) => (
+              <div
+                key={item.id}
+                className="flex flex-col sm:flex-row sm:items-center justify-between py-3.5 gap-3"
+              >
+                <div className="flex items-center gap-3 min-w-0 flex-1">
+                  <span className="text-xs font-mono text-rose-100/45 tabular-nums w-5 shrink-0">
+                    {String(idx + 1).padStart(2, '0')}
+                  </span>
+                  {item.media && (
+                    <PlatformIcon
+                      platform={item.media.platform}
+                      className="h-5 min-w-[24px] shrink-0"
                     />
                   )}
-                </motion.div>
-              )}
-            </AnimatePresence>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-semibold text-white truncate">
+                      {item.media ? item.media.title : item.url}
+                    </p>
+                    <div className="flex items-center gap-2 text-[11px] mt-0.5 font-mono tabular-nums flex-wrap">
+                      {item.status === 'pending' && (
+                        <span className="text-rose-100/50 font-sans">Queued</span>
+                      )}
+                      {item.status === 'analyzing' && (
+                        <span className="flex items-center gap-1 text-rose-400 font-sans">
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                          <span>Extracting...</span>
+                        </span>
+                      )}
+                      {item.status === 'ready' && item.media && (
+                        <span className="flex items-center gap-1.5 text-emerald-400 font-sans">
+                          <CheckCircle2 className="w-3 h-3 shrink-0" />
+                          <span>
+                            {item.media.qualities.length} streams
+                            {item.media.durationFormatted
+                              ? ` · ${item.media.durationFormatted}`
+                              : ''}
+                            {item.media.author?.name ? ` · ${item.media.author.name}` : ''}
+                          </span>
+                        </span>
+                      )}
+                      {item.status === 'error' && (
+                        <span className="flex items-center gap-1 text-red-400 font-sans">
+                          <AlertCircle className="w-3 h-3 shrink-0" />
+                          <span className="truncate">{item.error}</span>
+                        </span>
+                      )}
 
-            {/* Open Input Area */}
-            <div className="p-5 sm:px-6 border-b border-rose-300/15 space-y-3">
-              <textarea
-                value={rawText}
-                onChange={(e) => setRawText(e.target.value)}
-                placeholder="https://www.tiktok.com/@user/video/...&#10;https://www.instagram.com/reel/...&#10;https://example.com/video.mp4"
-                rows={3}
-                className="w-full bg-white/[0.04] border border-rose-300/20 rounded-[24px] p-4 text-xs text-white placeholder-rose-100/40 focus:outline-none focus:border-rose-400 font-mono"
-              />
+                      {item.downloadState === 'downloading' && (
+                        <span className="text-pink-300">
+                          · {item.downloadProgress ?? 0}%{' '}
+                          {item.downloadSpeed ? `(${item.downloadSpeed})` : ''}
+                        </span>
+                      )}
+                      {item.downloadState === 'completed' && (
+                        <span className="text-emerald-300">
+                          · Saved {item.completedFormat?.toUpperCase()}
+                        </span>
+                      )}
+                    </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-2.5">
-                <div className="flex items-center gap-3">
-                  <button
-                    type="button"
-                    onClick={handleParseUrls}
-                    disabled={parsedUrlCount === 0 || isProcessing}
-                    className="px-4 min-h-[40px] rounded-full text-xs font-semibold bg-white/[0.06] hover:bg-white/[0.12] text-white border border-rose-300/20 disabled:opacity-40 transition-colors whitespace-nowrap cursor-pointer"
-                  >
-                    Load Queue ({parsedUrlCount})
-                  </button>
-
-                  {!rawText.trim() && (
-                    <button
-                      type="button"
-                      onClick={loadSampleBatch}
-                      className="py-2 text-xs text-rose-100/65 hover:text-white underline underline-offset-4 decoration-rose-300/35 cursor-pointer"
-                    >
-                      Insert samples
-                    </button>
-                  )}
+                    {item.downloadState === 'downloading' && (
+                      <div className="w-full max-w-xs h-1.5 bg-white/10 rounded-full overflow-hidden mt-2">
+                        <div
+                          className="h-full bg-gradient-to-r from-rose-500 to-pink-400 rounded-full transition-all duration-150"
+                          style={{ width: `${Math.max(4, item.downloadProgress || 0)}%` }}
+                        />
+                      </div>
+                    )}
+                  </div>
                 </div>
 
-                {items.length > 0 && (
-                  <div className="flex items-center gap-2">
+                {item.status === 'error' && (
+                  <div className="flex items-center gap-2 shrink-0 pl-8 sm:pl-0">
                     <button
                       type="button"
-                      onClick={() => {
-                        abortControllersRef.current.forEach((ctrl) => ctrl.abort());
-                        abortControllersRef.current.clear();
-                        revokeBatchBlobs();
-                        setItems([]);
-                        setRawText('');
-                        setActiveWatchItem(null);
-                      }}
-                      className="w-10 h-10 flex items-center justify-center rounded-full bg-white/[0.06] hover:bg-red-500/15 text-rose-100/65 hover:text-red-400 border border-rose-300/20 transition-colors cursor-pointer"
-                      title="Clear queue"
-                      aria-label="Clear queue"
+                      onClick={() => handleRetrySingleUrl(item.id, item.url)}
+                      className="flex items-center gap-1.5 px-3.5 min-h-[38px] rounded-full text-xs font-medium bg-white/[0.06] hover:bg-white/[0.12] text-white border border-rose-300/20 transition-colors cursor-pointer"
                     >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={handleStartBatchAnalysis}
-                      disabled={isProcessing}
-                      className="flex items-center gap-1.5 px-5 min-h-[40px] rounded-full text-xs font-semibold bg-gradient-to-r from-rose-500 to-pink-500 hover:from-rose-400 hover:to-pink-400 text-white border border-white/25 disabled:opacity-40 transition-colors whitespace-nowrap cursor-pointer"
-                    >
-                      {isProcessing ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Play className="w-3.5 h-3.5 fill-current" />
-                      )}
-                      <span>{isProcessing ? 'Analyzing...' : 'Analyze All'}</span>
+                      <RotateCw className="w-3.5 h-3.5 text-rose-300" />
+                      <span>Retry</span>
                     </button>
                   </div>
                 )}
-              </div>
-            </div>
 
-            {/* Open Hairline Queue Items */}
-            <div className="px-5 sm:px-6 pb-safe overflow-y-auto flex-1">
-              {items.length === 0 ? (
-                <div className="text-center py-10 text-rose-100/60 text-xs space-y-1">
-                  <p className="text-sm font-medium text-white">Queue is empty</p>
-                  <p>Paste one or more video URLs above and click Load Queue.</p>
-                </div>
-              ) : (
-                <div className="divide-y divide-rose-300/15">
-                  {items.map((item, idx) => (
-                    <div
-                      key={item.id}
-                      className="flex flex-col sm:flex-row sm:items-center justify-between py-3.5 gap-3"
+                {item.status === 'ready' && item.media && (
+                  <div className="flex items-center gap-2 shrink-0 pl-8 sm:pl-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (item.media) {
+                          onSelectMedia(item.media);
+                          onClose();
+                        }
+                      }}
+                      className="px-3.5 min-h-[38px] rounded-full text-xs font-medium bg-white/[0.06] hover:bg-white/[0.12] text-white border border-rose-300/20 transition-colors cursor-pointer"
                     >
-                      <div className="flex items-center gap-3 min-w-0 flex-1">
-                        <span className="text-xs font-mono text-rose-100/45 tabular-nums w-5 shrink-0">
-                          {String(idx + 1).padStart(2, '0')}
+                      Inspect
+                    </button>
+
+                    {item.downloadState === 'downloading' ? (
+                      <button
+                        type="button"
+                        onClick={() => handleCancelBatchItem(item.id)}
+                        className="flex items-center gap-1 px-3.5 min-h-[38px] rounded-full text-xs font-semibold bg-red-500/15 hover:bg-red-500/25 text-red-200 border border-red-400/35 transition-colors cursor-pointer"
+                      >
+                        <Square className="w-3 h-3 fill-current" />
+                        <span>Stop</span>
+                      </button>
+                    ) : item.downloadState === 'completed' && item.completedBlobUrl ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setActiveWatchItem({
+                            title:
+                              item.completedTitle || item.media?.title || 'Downloaded Media',
+                            blobUrl: item.completedBlobUrl!,
+                            resolution: item.completedResolution || 'MP4',
+                            format: item.completedFormat || 'mp4',
+                          })
+                        }
+                        className="flex items-center gap-1.5 px-3.5 min-h-[38px] rounded-full text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white transition-colors cursor-pointer"
+                      >
+                        <Play className="w-3 h-3 fill-current" />
+                        <span>
+                          {item.completedFormat === 'mp3' ? 'Play MP3' : 'Watch MP4'}
                         </span>
-                        <div className="min-w-0 flex-1">
-                          <p className="text-xs font-medium text-white truncate">
-                            {item.media ? item.media.title : item.url}
-                          </p>
-                          <div className="flex items-center gap-2 text-[11px] mt-0.5 font-mono tabular-nums flex-wrap">
-                            {item.status === 'pending' && (
-                              <span className="text-rose-100/50 font-sans">Queued</span>
-                            )}
-                            {item.status === 'analyzing' && (
-                              <span className="flex items-center gap-1 text-rose-400 font-sans">
-                                <Loader2 className="w-3 h-3 animate-spin" />
-                                <span>Extracting...</span>
-                              </span>
-                            )}
-                            {item.status === 'ready' && (
-                              <span className="flex items-center gap-1.5 text-emerald-400 font-sans">
-                                <CheckCircle2 className="w-3 h-3" />
-                                <span>Ready ({item.media?.qualities.length} streams)</span>
-                              </span>
-                            )}
-                            {item.status === 'error' && (
-                              <span className="flex items-center gap-1 text-red-400 font-sans">
-                                <AlertCircle className="w-3 h-3" />
-                                <span className="truncate">{item.error}</span>
-                              </span>
-                            )}
-
-                            {item.downloadState === 'downloading' && (
-                              <span className="text-pink-300">
-                                · {item.downloadProgress ?? 0}%{' '}
-                                {item.downloadSpeed ? `(${item.downloadSpeed})` : ''}
-                              </span>
-                            )}
-                            {item.downloadState === 'completed' && (
-                              <span className="text-emerald-300">· Saved</span>
-                            )}
-                          </div>
-
-                          {item.downloadState === 'downloading' && (
-                            <div className="w-full max-w-xs h-1.5 bg-white/10 rounded-full overflow-hidden mt-2">
-                              <div
-                                className="h-full bg-gradient-to-r from-rose-500 to-pink-400 rounded-full transition-all duration-150"
-                                style={{ width: `${Math.max(4, item.downloadProgress || 0)}%` }}
-                              />
-                            </div>
-                          )}
-                        </div>
-                      </div>
-
-                      {item.status === 'ready' && item.media && (
-                        <div className="flex items-center gap-2 shrink-0 pl-8 sm:pl-0">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (item.media) {
-                                onSelectMedia(item.media);
-                                onClose();
-                              }
-                            }}
-                            className="px-3.5 min-h-[38px] rounded-full text-xs font-medium bg-white/[0.06] hover:bg-white/[0.12] text-white border border-rose-300/20 transition-colors cursor-pointer"
-                          >
-                            Inspect
-                          </button>
-
-                          {item.downloadState === 'downloading' ? (
-                            <button
-                              type="button"
-                              onClick={() => handleCancelBatchItem(item.id)}
-                              className="flex items-center gap-1 px-3.5 min-h-[38px] rounded-full text-xs font-semibold bg-red-500/15 hover:bg-red-500/25 text-red-200 border border-red-400/35 transition-colors cursor-pointer"
-                            >
-                              <Square className="w-3 h-3 fill-current" />
-                              <span>Stop</span>
-                            </button>
-                          ) : item.downloadState === 'completed' && item.completedBlobUrl ? (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setActiveWatchItem({
-                                  title:
-                                    item.completedTitle ||
-                                    item.media?.title ||
-                                    'Downloaded Media',
-                                  blobUrl: item.completedBlobUrl!,
-                                  resolution: item.completedResolution || 'MP4',
-                                  format: item.completedFormat || 'mp4',
-                                })
-                              }
-                              className="flex items-center gap-1.5 px-3.5 min-h-[38px] rounded-full text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white transition-colors cursor-pointer"
-                            >
-                              <Play className="w-3 h-3 fill-current" />
-                              <span>
-                                {item.completedFormat === 'mp3'
-                                  ? 'Play MP3'
-                                  : item.completedFormat === 'm4a'
-                                    ? 'Play M4A'
-                                    : 'Watch MP4'}
-                              </span>
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                if (item.media) handleDownloadItem(item.id, item.media);
-                              }}
-                              className="flex items-center gap-1.5 px-4 min-h-[38px] rounded-full text-xs font-semibold bg-gradient-to-r from-rose-500 to-pink-500 hover:from-rose-400 hover:to-pink-400 text-white border border-white/25 transition-colors cursor-pointer"
-                            >
-                              <Download className="w-3.5 h-3.5" />
-                              <span>Download</span>
-                            </button>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {/* Footer */}
-            {items.some((it) => it.status === 'ready') && (
-              <div className="px-5 sm:px-6 py-4 pb-safe border-t border-rose-300/15 flex items-center justify-between gap-4">
-                <span className="text-xs text-rose-100/65 font-mono tabular-nums">
-                  {items.filter((it) => it.status === 'ready').length} ready
-                </span>
-                <button
-                  type="button"
-                  onClick={handleDownloadAllReady}
-                  className="flex items-center gap-2 px-5 min-h-[42px] rounded-full text-xs font-semibold bg-gradient-to-r from-rose-500 to-pink-500 hover:from-rose-400 hover:to-pink-400 text-white border border-white/25 transition-colors cursor-pointer"
-                >
-                  <Download className="w-4 h-4" />
-                  <span>Download All Ready</span>
-                </button>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!item.media) return;
+                          const resolvedQ = resolveBatchQuality(item.media);
+                          if (!resolvedQ) {
+                            handleDownloadItem(item.id, item.media);
+                            return;
+                          }
+                          setPendingRenameItem({
+                            itemId: item.id,
+                            media: item.media,
+                            quality: resolvedQ,
+                          });
+                        }}
+                        className="flex items-center gap-1.5 px-4 min-h-[38px] rounded-full text-xs font-semibold bg-gradient-to-r from-rose-500 to-pink-500 hover:from-rose-400 hover:to-pink-400 text-white border border-white/25 transition-colors cursor-pointer"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Download</span>
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
-            )}
-          </motion.div>
-        </motion.div>
-      )}
-    </AnimatePresence>
+            ))}
+          </div>
+        )}
+      </div>
+    </ModalSheet>
+
+    <DownloadNameModal
+      isOpen={Boolean(pendingRenameItem)}
+      onClose={() => setPendingRenameItem(null)}
+      defaultBaseName={suggestBaseFilename(pendingRenameItem?.media.title)}
+      format={pendingRenameItem?.quality.format === 'mp3' ? 'mp3' : 'mp4'}
+      qualityLabel={pendingRenameItem?.quality.label || 'Media Download'}
+      fileSizeFormatted={pendingRenameItem?.quality.fileSizeFormatted}
+      onConfirm={(finalFilename, cleanBaseName) => {
+        if (!pendingRenameItem) return;
+        const target = pendingRenameItem;
+        setPendingRenameItem(null);
+        handleDownloadItem(target.itemId, target.media, finalFilename, cleanBaseName);
+      }}
+    />
+    </>
   );
 }

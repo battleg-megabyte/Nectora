@@ -2,7 +2,7 @@ export function buildLlmsTxt(origin: string): string {
   return `# WuKong-Vid (AI Agent & MCP Spec v1.4.0)
 
 > Zero-auth Streamable HTTP MCP + REST media extractor for automated agents.
-> Platforms: tiktok, instagram, facebook, twitter, reddit, vimeo, direct (mp4/webm/m3u8/mp3).
+> Platforms: tiktok, instagram, facebook, twitter, reddit, vimeo, direct (mp4/m3u8/mp3).
 > Excluded: youtube (returns HTTP 400).
 
 ## MCP Transport
@@ -20,19 +20,18 @@ export function buildLlmsTxt(origin: string): string {
 
 ## Tools
 - \`inspect_url_platform(url)\` -> zero-latency SSRF/policy validation + detected platform + normalized URL.
-- \`extract_media_streams(url, preferred_quality?, format_filter?, compact?, fields?, verify_ready?)\` -> returns \`bestMp4Url\`, \`best720pUrl\`, \`best480pUrl\`, \`best360pUrl\`, \`bestMp3Url\`, \`bestM4aUrl\`, \`oneStepDownloadUrl\`, \`curlCommand\`, \`quickLinks\`, \`qualities\`. Pass \`fields:["bestMp4Url","bestMp3Url","title"]\` for minimal output tokens.
-- \`extract_audio_mp3(url, bitrate?, verify_ready?)\` -> \`bitrate\` in \`320k|192k|128k|m4a_256k\`. Returns ready \`downloadUrl\`, \`oneStepDownloadUrl\`, \`curlCommand\`.
+- \`extract_media_streams(url, preferred_quality?, format_filter?, compact?, fields?, verify_ready?)\` -> returns \`bestMp4Url\`, \`best720pUrl\`, \`best480pUrl\`, \`best360pUrl\`, \`bestMp3Url\`, \`oneStepDownloadUrl\`, \`curlCommand\`, \`quickLinks\`, \`qualities\`. Pass \`fields:["bestMp4Url","bestMp3Url","title"]\` for minimal output tokens.
+- \`extract_audio_mp3(url, bitrate?, verify_ready?)\` -> \`bitrate\` in \`320k|192k|128k\`. Returns ready \`downloadUrl\`, \`oneStepDownloadUrl\`, \`curlCommand\`.
 - \`batch_extract_media(urls, preferred_quality?, format_filter?, fields?)\` -> concurrent extraction for up to 10 URLs.
 - \`build_download_url(stream_url, format?, bitrate?, scale_height?, audio_url?, filename?)\` -> constructs \`/api/download\` attachment URL.
 - \`verify_download_stream(stream_url, format?, bitrate?, scale_height?, audio_url?)\` -> fast cached header & byte check.
 - \`list_capabilities()\` -> supported platforms, presets, endpoints.
 
 ## Fast REST Calls
-- 1-Step Direct Binary Stream: \`GET ${origin}/api/quick-download?url=<ENCODED_URL>&quality=1080p\` (\`quality\`: \`2160p|1440p|1080p|720p|480p|360p|mp3_320k|mp3_192k|mp3_128k|m4a_256k\`)
+- 1-Step Direct Binary Stream: \`GET ${origin}/api/quick-download?url=<ENCODED_URL>&quality=1080p\` (\`quality\`: \`2160p|1440p|1080p|720p|480p|360p|mp3_320k|mp3_192k|mp3_128k\`)
 - Metadata + Links JSON: \`POST ${origin}/api/analyze\` body \`{"url":"...","preferred_quality":"1080p"}\`
 - Batch JSON (<=10): \`POST ${origin}/api/batch-analyze\` body \`{"urls":["..."],"preferred_quality":"1080p","format_filter":"all"}\`
-- Transcode/Attachment Proxy: \`GET ${origin}/api/download?url=<STREAM_URL>&format=mp4|mp3|m4a&bitrate=320k&scaleHeight=720\`
-`;
+- Transcode/Attachment Proxy: \`GET ${origin}/api/download?url=<STREAM_URL>&format=mp4|mp3&bitrate=320k&scaleHeight=720\``;
 }
 
 export function buildLlmsFullTxt(origin: string): string {
@@ -142,7 +141,7 @@ export function buildOpenApiSpec(origin: string) {
               required: false,
               schema: {
                 type: 'string',
-                enum: ['2160p', '1440p', '1080p', '720p', '480p', '360p', 'mp3_320k', 'mp3_192k', 'mp3_128k', 'm4a_256k'],
+                enum: ['2160p', '1440p', '1080p', '720p', '480p', '360p', 'mp3_320k', 'mp3_192k', 'mp3_128k'],
                 default: '1080p',
               },
             },
@@ -151,7 +150,7 @@ export function buildOpenApiSpec(origin: string) {
           responses: {
             '200': {
               description: 'Binary media stream',
-              content: { 'video/mp4': {}, 'audio/mpeg': {}, 'audio/mp4': {} },
+              content: { 'video/mp4': {}, 'audio/mpeg': {} },
             },
             '400': { description: 'Invalid or excluded URL' },
           },
@@ -186,21 +185,21 @@ export function buildOpenApiSpec(origin: string) {
       '/api/download': {
         get: {
           operationId: 'downloadMediaStream',
-          summary: 'Stream or transcode extracted media URL to MP4/MP3/M4A',
+          summary: 'Stream or transcode extracted media URL to MP4 or MP3',
           parameters: [
             { name: 'url', in: 'query', required: true, schema: { type: 'string', format: 'uri' } },
             {
               name: 'format',
               in: 'query',
               required: false,
-              schema: { type: 'string', enum: ['mp4', 'mp3', 'm4a', 'webm'], default: 'mp4' },
+              schema: { type: 'string', enum: ['mp4', 'mp3'], default: 'mp4' },
             },
             { name: 'filename', in: 'query', required: false, schema: { type: 'string' } },
             {
               name: 'bitrate',
               in: 'query',
               required: false,
-              schema: { type: 'string', enum: ['320k', '192k', '128k', '256k'] },
+              schema: { type: 'string', enum: ['320k', '192k', '128k'] },
             },
             {
               name: 'scaleHeight',
@@ -213,7 +212,7 @@ export function buildOpenApiSpec(origin: string) {
           responses: {
             '200': {
               description: 'Binary media attachment stream',
-              content: { 'video/mp4': {}, 'audio/mpeg': {}, 'audio/mp4': {} },
+              content: { 'video/mp4': {}, 'audio/mpeg': {} },
             },
             '400': { description: 'Invalid parameters' },
           },
@@ -255,7 +254,7 @@ export function buildOpenApiSpec(origin: string) {
             id: { type: 'string' },
             label: { type: 'string' },
             resolution: { type: 'string' },
-            format: { type: 'string', enum: ['mp4', 'mp3', 'm4a', 'webm'] },
+            format: { type: 'string', enum: ['mp4', 'mp3'] },
             url: { type: 'string' },
             audioUrl: { type: 'string' },
             isNative: { type: 'boolean' },
@@ -292,7 +291,7 @@ export function buildMcpManifest(origin: string) {
     displayName: 'WuKong-Vid MCP Server',
     version: '1.4.0',
     description:
-      'Zero-auth MCP server resolving public social/video/HLS URLs into deterministic MP4 (2160p-360p) and MP3/M4A download streams.',
+      'Zero-auth MCP server resolving public social/video/HLS URLs into deterministic MP4 (2160p-360p) and MP3 (320k/192k/128k) download streams.',
     transport: {
       type: 'streamable-http',
       url: `${origin}/mcp`,
@@ -324,7 +323,7 @@ export function buildAgentCard(origin: string) {
     name: 'WuKong-Vid',
     version: '1.4.0',
     description:
-      'Machine-first media extraction & MP4/MP3/M4A stream service for AI agents.',
+      'Machine-first media extraction & MP4/MP3 stream service for AI agents.',
     url: `${origin}/`,
     mcp: {
       transport: 'streamable-http',
@@ -351,9 +350,9 @@ export function buildAiPluginManifest(origin: string) {
     schema_version: 'v1',
     name_for_human: 'WuKong-Vid',
     name_for_model: 'wukong_vid',
-    description_for_human: 'Extract and download public MP4 videos and MP3/M4A audio streams.',
+    description_for_human: 'Extract and download public MP4 videos and MP3 audio streams.',
     description_for_model:
-      'Resolves public TikTok, Instagram, Facebook, X, Reddit, Vimeo, and direct video/HLS URLs into deterministic MP4 (2160p-360p), MP3 (320k/192k/128k), and M4A (256k) downloads. YouTube URLs excluded.',
+      'Resolves public TikTok, Instagram, Facebook, X, Reddit, Vimeo, and direct video/HLS URLs into deterministic MP4 (2160p-360p) and MP3 (320k/192k/128k) downloads. YouTube URLs excluded.',
     auth: { type: 'none' },
     api: { type: 'openapi', url: `${origin}/openapi.json` },
     logo_url: `${origin}/monkey-king-icon.jpg`,

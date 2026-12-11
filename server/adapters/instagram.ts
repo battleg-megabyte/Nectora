@@ -110,8 +110,8 @@ export class InstagramAdapter implements PlatformAdapter {
 
     try {
       const { response: redir, finalUrl } = await safeFetch(candidate, {
-        method: 'GET',
-        signal: AbortSignal.timeout(3500),
+        method: 'HEAD',
+        signal: AbortSignal.timeout(2500),
         headers: { 'User-Agent': 'Discordbot/2.0 (+https://discordapp.com)' },
       });
       await redir.body?.cancel().catch(() => {});
@@ -269,7 +269,7 @@ export class InstagramAdapter implements PlatformAdapter {
 
     const snapRes = await fetch('https://snapsave.app/action.php?lang=en', {
       method: 'POST',
-      signal: AbortSignal.timeout(9000),
+      signal: AbortSignal.timeout(5500),
       headers: {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
@@ -368,7 +368,7 @@ export class InstagramAdapter implements PlatformAdapter {
             new Promise<IgCandidate>((res, rej) => {
               const t = setTimeout(() => {
                 this.trySnapSave(canonicalUrl).then(res, rej);
-              }, 750);
+              }, 350);
               t.unref?.();
             }),
           ]);
@@ -397,7 +397,7 @@ export class InstagramAdapter implements PlatformAdapter {
           try {
             const oembedRes = await fetch(
               `https://api.instagram.com/oembed/?url=${encodeURIComponent(canonicalUrl)}`,
-              { signal: AbortSignal.timeout(2500), headers: { 'User-Agent': 'Mozilla/5.0' } }
+              { signal: AbortSignal.timeout(1600), headers: { 'User-Agent': 'Mozilla/5.0' } }
             );
             if (oembedRes.ok) {
               const oembedData: any = await oembedRes.json();

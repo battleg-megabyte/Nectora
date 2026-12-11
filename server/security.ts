@@ -3,8 +3,8 @@ import dns from 'dns/promises';
 import net from 'net';
 import path from 'path';
 
-export type AllowedMediaFormat = 'mp4' | 'mp3' | 'm4a' | 'webm';
-export type AllowedAudioBitrate = '320k' | '192k' | '128k' | '256k';
+export type AllowedMediaFormat = 'mp4' | 'mp3';
+export type AllowedAudioBitrate = '320k' | '192k' | '128k';
 export type AllowedScaleHeight = 2160 | 1440 | 1080 | 720 | 480 | 360;
 
 /**
@@ -432,7 +432,7 @@ function parseBaseInt(token: string, radix: number): number {
 
 export function sanitizeMediaFormat(raw?: string): AllowedMediaFormat | null {
   const fmt = (raw || 'mp4').toLowerCase().trim();
-  if (fmt === 'mp4' || fmt === 'mp3' || fmt === 'm4a' || fmt === 'webm') {
+  if (fmt === 'mp4' || fmt === 'mp3') {
     return fmt;
   }
   return null;
@@ -440,7 +440,7 @@ export function sanitizeMediaFormat(raw?: string): AllowedMediaFormat | null {
 
 export function sanitizeAudioBitrate(raw?: string, fallback: AllowedAudioBitrate = '320k'): AllowedAudioBitrate {
   const clean = (raw || '').toLowerCase().trim();
-  if (clean === '320k' || clean === '256k' || clean === '192k' || clean === '128k') {
+  if (clean === '320k' || clean === '192k' || clean === '128k') {
     return clean;
   }
   return fallback;
@@ -456,7 +456,7 @@ export function sanitizeVideoHeight(raw?: string): AllowedScaleHeight | undefine
 
 /**
  * Sanitizes a filename to protect against path traversal, CRLF header injection, and malicious characters.
- * Ensures the extension is strictly an allowlisted media format (.mp4, .mp3, .m4a, .webm).
+ * Ensures the extension is strictly an allowlisted media format (.mp4, .mp3).
  */
 export function sanitizeFilename(rawName: string, defaultExt: string = 'mp4'): string {
   const safeExt = sanitizeMediaFormat(defaultExt) || 'mp4';
@@ -469,25 +469,38 @@ export function sanitizeFilename(rawName: string, defaultExt: string = 'mp4'): s
   let clean = rawName.replace(/[\x00-\x1f\x7f]/g, '');
   // Remove path traversal components (Windows + POSIX)
   clean = path.basename(clean.replace(/\\/g, '/'));
-  // Strip any accidental .html or .htm extensions
-  clean = clean.replace(/\.html?$/i, '');
-  // Strip invalid characters for file systems across Windows, Mac, Linux, Android, iOS
+  // Strip any accidental known media or web extensions at the end (preserves intentional dots like "v2.0" or "Pt. 1")
+  clean = clean.replace(
+    /(?:\.(?:mp4|mp3|m4a|webm|mov|mkv|avi|flv|wmv|ts|m4v|ogg|wav|flac|aac|html?))+$/i,
+    ''
+  );
+  // Collapse suspicious dot runs
+  clean = clean.replace(/\.{2,}/g, '.');
+  // Replace invalid filesystem/header characters across Windows, Mac, Linux, Android, iOS
   clean = clean.replace(/[/\\?%*:|"<>#&{}!~;`$+=@^]/g, '_');
+  // Normalize redundant whitespace
+  clean = clean.replace(/\s+/g, ' ');
   // Trim spaces, underscores, and dots from ends
   clean = clean.trim().replace(/^[\s._-]+|[\s._-]+$/g, '');
-
-  // Strip existing extension if any so we can cleanly append the exact target extension
-  clean = clean.replace(/\.[a-zA-Z0-9]{1,6}$/, '');
 
   if (!clean) {
     clean = `wukong_vid_${Date.now()}`;
   }
 
-  if (clean.length > 60) {
-    clean = clean.slice(0, 60);
+  if (clean.length > 100) {
+    clean = clean.slice(0, 100).trim().replace(/^[\s._-]+|[\s._-]+$/g, '') || clean.slice(0, 100);
   }
 
   return `${clean}.${safeExt}`;
+}
+
+export function sanitizeId3Metadata(raw?: string, maxLen: number = 120): string {
+  if (!raw || typeof raw !== 'string') return '';
+  return raw
+    .replace(/[\x00-\x1f\x7f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
 }
 
 /**

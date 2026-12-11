@@ -2,7 +2,7 @@ import { PlatformAdapter, formatDuration } from './base.js';
 import { AdapterResult, MediaMetadata, QualityOption } from '../types.js';
 import { validateSafeUrl, sanitizeHttpUrl, getPlatformSecurityCookies } from '../security.js';
 import { extractWithYtDlp } from './ytdlp.js';
-import { normalizeResolutionFromDimensions } from './probe.js';
+import { normalizeResolutionFromDimensions, parseDimensionsFromUrl } from './probe.js';
 
 export class TwitterAdapter implements PlatformAdapter {
   readonly platformName = 'Twitter / X';
@@ -26,26 +26,81 @@ export class TwitterAdapter implements PlatformAdapter {
     }
   }
 
-  private inferResFromVariant(v: any): string {
-    const dimRes = normalizeResolutionFromDimensions(v?.width, v?.height);
-    if (dimRes) return dimRes;
-    const urlMatch = String(v?.url || '').match(/\/vid\/(?:avc1\/)?(\d+)x(\d+)\//i);
-    if (urlMatch) {
-      return (
-        normalizeResolutionFromDimensions(parseInt(urlMatch[1], 10), parseInt(urlMatch[2], 10)) ||
-        'original'
-      );
-    }
+  private inferResAndDims(v: any): { resolution: string; width?: number; height?: number } {
+    const urlDims = parseDimensionsFromUrl(String(v?.url || ''));
+    const width = Number(v?.width) || urlDims.width;
+    const height = Number(v?.height) || urlDims.height;
+    const dimRes = normalizeResolutionFromDimensions(width, height);
+    if (dimRes) return { resolution: dimRes, width, height };
     const bitrate = Number(v?.bitrate) || 0;
-    if (bitrate >= 2000000) return '720p';
-    if (bitrate >= 800000) return '480p';
-    if (bitrate > 0) return '360p';
-    return 'original';
+    if (bitrate >= 2000000) return { resolution: '720p', width, height };
+    if (bitrate >= 800000) return { resolution: '480p', width, height };
+    if (bitrate > 0) return { resolution: '360p', width, height };
+    return { resolution: 'original', width, height };
+  }
+
+  private buildVariantQualities(variants: any[], fallbackUrl: string, isGif: boolean): QualityOption[] {
+    const qualities: QualityOption[] = [];
+    const seenUrls = new Set<string>();
+    const seenRes = new Set<string>();
+
+    if (variants.length > 0) {
+      variants.forEach((v, idx) => {
+        const cleanV = sanitizeHttpUrl(v.url);
+        if (!cleanV || seenUrls.has(cleanV)) return;
+        const { resolution, width, height } = this.inferResAndDims(v);
+        if (resolution !== 'original' && seenRes.has(resolution)) return;
+        seenUrls.add(cleanV);
+        seenRes.add(resolution);
+        qualities.push({
+          id: `${resolution}_${idx}`,
+          label: `${resolution.toUpperCase()} MP4`,
+          resolution,
+          format: 'mp4',
+          url: cleanV,
+          width,
+          height,
+          isNative: qualities.length === 0,
+          hasAudio: !isGif,
+        });
+      });
+    }
+
+    if (qualities.length === 0 && fallbackUrl) {
+      const dims = parseDimensionsFromUrl(fallbackUrl);
+      const resolution = normalizeResolutionFromDimensions(dims.width, dims.height) || 'original';
+      qualities.push({
+        id: 'original_mp4',
+        label: 'Original MP4',
+        resolution,
+        format: 'mp4',
+        url: fallbackUrl,
+        width: dims.width,
+        height: dims.height,
+        isNative: true,
+        hasAudio: !isGif,
+      });
+    }
+
+    if (!isGif && qualities[0]?.url) {
+      qualities.push({
+        id: 'audio',
+        label: 'MP3 Audio (320 kbps)',
+        resolution: 'audio',
+        format: 'mp3',
+        bitrateKbps: 320,
+        url: qualities[0].url,
+        isNative: true,
+        hasAudio: true,
+      });
+    }
+
+    return qualities;
   }
 
   private async tryFxTwitter(statusId: string, originalUrl: string): Promise<MediaMetadata> {
     const fxRes = await fetch(`https://api.fxtwitter.com/status/${statusId}`, {
-      signal: AbortSignal.timeout(4800),
+      signal: AbortSignal.timeout(4000),
       headers: {
         'User-Agent': 'WuKong-Vid/2.0 (Media Extractor)',
         Accept: 'application/json',
@@ -71,56 +126,9 @@ export class TwitterAdapter implements PlatformAdapter {
     if (!bestUrl) throw new Error('FxTwitter returned no MP4 variant');
 
     const isGif = firstVideo.type === 'gif';
-    const qualities: QualityOption[] = [];
-    const seenUrls = new Set<string>();
-    const seenRes = new Set<string>();
-
-    if (variants.length > 0) {
-      variants.forEach((v, idx) => {
-        const cleanV = sanitizeHttpUrl(v.url);
-        if (!cleanV || seenUrls.has(cleanV)) return;
-        const res = this.inferResFromVariant(v);
-        if (seenRes.has(res)) return;
-        seenUrls.add(cleanV);
-        seenRes.add(res);
-        qualities.push({
-          id: `${res}_${idx}`,
-          label: `${res.toUpperCase()} MP4`,
-          resolution: res,
-          format: 'mp4',
-          url: cleanV,
-          width: v.width,
-          height: v.height,
-          isNative: qualities.length === 0,
-          hasAudio: !isGif,
-        });
-      });
-    } else {
-      qualities.push({
-        id: 'original_mp4',
-        label: 'Original MP4',
-        resolution: 'original',
-        format: 'mp4',
-        url: bestUrl,
-        isNative: true,
-        hasAudio: !isGif,
-      });
-    }
-
-    if (!isGif) {
-      qualities.push({
-        id: 'audio',
-        label: 'MP3 Audio (320 kbps)',
-        resolution: 'audio',
-        format: 'mp3',
-        bitrateKbps: 320,
-        url: bestUrl,
-        isNative: true,
-        hasAudio: true,
-      });
-    }
-
+    const qualities = this.buildVariantQualities(variants, bestUrl, isGif);
     const durationSec = Math.round(Number(firstVideo.duration) || 0);
+
     return {
       id: statusId,
       originalUrl,
@@ -146,7 +154,7 @@ export class TwitterAdapter implements PlatformAdapter {
 
   private async tryVxTwitter(statusId: string, originalUrl: string, cookies: string): Promise<MediaMetadata> {
     const vxRes = await fetch(`https://api.vxtwitter.com/Twitter/status/${statusId}`, {
-      signal: AbortSignal.timeout(4800),
+      signal: AbortSignal.timeout(4000),
       headers: {
         'User-Agent': 'Mozilla/5.0',
         Cookie: cookies,
@@ -163,29 +171,7 @@ export class TwitterAdapter implements PlatformAdapter {
     }
 
     const isGif = vxData.media_extended?.[0]?.type === 'gif';
-    const qualities: QualityOption[] = [
-      {
-        id: 'original_mp4',
-        label: 'Original MP4 Stream',
-        resolution: 'original',
-        format: 'mp4',
-        url: mediaUrl,
-        isNative: true,
-        hasAudio: !isGif,
-      },
-    ];
-    if (!isGif) {
-      qualities.push({
-        id: 'audio',
-        label: 'MP3 Audio (320 kbps)',
-        resolution: 'audio',
-        format: 'mp3',
-        bitrateKbps: 320,
-        url: mediaUrl,
-        isNative: true,
-        hasAudio: true,
-      });
-    }
+    const qualities = this.buildVariantQualities([], mediaUrl, isGif);
 
     return {
       id: statusId,
@@ -208,6 +194,69 @@ export class TwitterAdapter implements PlatformAdapter {
     };
   }
 
+  private async trySyndication(statusId: string, originalUrl: string): Promise<MediaMetadata> {
+    const synRes = await fetch(
+      `https://cdn.syndication.twimg.com/tweet-result?id=${statusId}&token=x`,
+      {
+        signal: AbortSignal.timeout(4000),
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+          Accept: 'application/json',
+        },
+      }
+    );
+    if (!synRes.ok) throw new Error(`Syndication HTTP ${synRes.status}`);
+    const data: any = await synRes.json();
+    const mediaDetail = data?.mediaDetails?.find(
+      (m: any) => m?.type === 'video' || m?.type === 'animated_gif'
+    );
+    const rawVariants: any[] =
+      data?.video?.variants || mediaDetail?.video_info?.variants || [];
+    const mp4Variants = rawVariants
+      .filter((v: any) => (v?.type === 'video/mp4' || v?.content_type === 'video/mp4') && (v?.src || v?.url))
+      .map((v: any) => ({ ...v, url: v.url || v.src }))
+      .sort((a: any, b: any) => (b.bitrate || 0) - (a.bitrate || 0));
+
+    const hlsFallbackVariant = rawVariants.find(
+      (v: any) =>
+        (v?.type === 'application/x-mpegURL' ||
+          v?.content_type === 'application/x-mpegURL' ||
+          v?.type === 'application/vnd.apple.mpegurl' ||
+          v?.content_type === 'application/vnd.apple.mpegurl') &&
+        (v?.src || v?.url)
+    );
+    const bestUrl = sanitizeHttpUrl(
+      mp4Variants[0]?.url || hlsFallbackVariant?.url || hlsFallbackVariant?.src || ''
+    );
+    if (!bestUrl) throw new Error('Syndication returned no video');
+
+    const isGif = mediaDetail?.type === 'animated_gif' || data?.video?.contentType === 'gif';
+    const qualities = this.buildVariantQualities(mp4Variants, bestUrl, isGif);
+    const durationSec = Math.round((Number(mediaDetail?.video_info?.duration_millis) || 0) / 1000);
+
+    return {
+      id: statusId,
+      originalUrl,
+      platform: 'twitter',
+      title: data?.text
+        ? String(data.text).slice(0, 110)
+        : `Post by @${data?.user?.screen_name || 'user'}`,
+      description: data?.text || '',
+      author: {
+        name: data?.user?.name || 'X User',
+        username: data?.user?.screen_name || 'user',
+        profileUrl: `https://x.com/${data?.user?.screen_name || ''}`,
+        avatarUrl: sanitizeHttpUrl(data?.user?.profile_image_url_https) || undefined,
+      },
+      thumbnailUrl: sanitizeHttpUrl(data?.video?.poster || mediaDetail?.media_url_https || ''),
+      durationSeconds: durationSec || undefined,
+      durationFormatted: durationSec > 0 ? formatDuration(durationSec) : undefined,
+      qualities,
+      extractedAt: new Date().toISOString(),
+      sourceType: isGif ? 'clip' : 'video',
+    };
+  }
+
   async extract(url: string, cookies?: string): Promise<AdapterResult> {
     try {
       const safeCheck = await validateSafeUrl(url);
@@ -224,10 +273,11 @@ export class TwitterAdapter implements PlatformAdapter {
           const fastMeta = await Promise.any([
             this.tryFxTwitter(statusId, url),
             this.tryVxTwitter(statusId, url, activeCookies),
+            this.trySyndication(statusId, url),
           ]);
           return { success: true, data: fastMeta };
         } catch {
-          // Both fast JSON resolvers failed; fall back to yt-dlp
+          // All fast JSON resolvers failed; fall back to yt-dlp
         }
       }
 

@@ -9,10 +9,10 @@ function resolveTikWmUrl(raw: string): string {
   return sanitizeHttpUrl(abs);
 }
 
+let tikWmLastStartedAt = 0;
 let tikWmQueue: Promise<void> = Promise.resolve();
-let lastTikWmDoneAt = 0;
 
-async function withTikWmSlot<T>(fn: () => Promise<T>): Promise<T> {
+async function waitTikWmPacing(): Promise<void> {
   const prev = tikWmQueue;
   let release!: () => void;
   tikWmQueue = new Promise<void>((r) => {
@@ -20,13 +20,12 @@ async function withTikWmSlot<T>(fn: () => Promise<T>): Promise<T> {
   });
   await prev;
   try {
-    const elapsed = Date.now() - lastTikWmDoneAt;
-    if (elapsed < 900) {
-      await new Promise((r) => setTimeout(r, 900 - elapsed));
+    const elapsed = Date.now() - tikWmLastStartedAt;
+    if (elapsed < 1050) {
+      await new Promise((r) => setTimeout(r, 1050 - elapsed));
     }
-    return await fn();
+    tikWmLastStartedAt = Date.now();
   } finally {
-    lastTikWmDoneAt = Date.now();
     release();
   }
 }
@@ -41,12 +40,15 @@ async function scheduleSssTikSlot(): Promise<void> {
     release = r;
   });
   await prev;
-  const elapsed = Date.now() - lastSssTikCallAt;
-  if (elapsed < 750) {
-    await new Promise((r) => setTimeout(r, 750 - elapsed));
+  try {
+    const elapsed = Date.now() - lastSssTikCallAt;
+    if (elapsed < 280) {
+      await new Promise((r) => setTimeout(r, 280 - elapsed));
+    }
+    lastSssTikCallAt = Date.now();
+  } finally {
+    release();
   }
-  lastSssTikCallAt = Date.now();
-  release();
 }
 
 export class TikTokAdapter implements PlatformAdapter {
@@ -89,7 +91,7 @@ export class TikTokAdapter implements PlatformAdapter {
         try {
           const { response: headRes, finalUrl } = await safeFetch(targetUrl, {
             method: 'GET',
-            signal: AbortSignal.timeout(4800),
+            signal: AbortSignal.timeout(4000),
             headers: {
               'User-Agent':
                 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1',
@@ -114,178 +116,158 @@ export class TikTokAdapter implements PlatformAdapter {
             : targetUrl
           : targetUrl;
 
-      const queryCandidates = Array.from(new Set([canonicalTiktokUrl, targetUrl]));
-
       const extractViaTikWm = async (): Promise<AdapterResult> => {
-        for (const qUrl of queryCandidates) {
-          for (let attempt = 0; attempt < 2; attempt++) {
-            try {
-              const apiRes = await withTikWmSlot(() =>
-                attempt === 0
-                  ? fetch(`https://www.tikwm.com/api/?url=${encodeURIComponent(qUrl)}&hd=1`, {
-                      signal: AbortSignal.timeout(10500),
-                      headers: {
-                        'User-Agent':
-                          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
-                        Accept: 'application/json',
-                      },
-                    })
-                  : fetch('https://www.tikwm.com/api/', {
-                      method: 'POST',
-                      signal: AbortSignal.timeout(10500),
-                      headers: {
-                        'User-Agent':
-                          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
-                        'Content-Type': 'application/x-www-form-urlencoded',
-                        Accept: 'application/json',
-                      },
-                      body: `url=${encodeURIComponent(qUrl)}&hd=1`,
-                    })
-              );
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            await waitTikWmPacing();
+            const apiRes =
+              attempt === 0
+                ? await fetch(`https://www.tikwm.com/api/?url=${encodeURIComponent(canonicalTiktokUrl)}&hd=1`, {
+                    signal: AbortSignal.timeout(7000),
+                    headers: {
+                      'User-Agent':
+                        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
+                      Accept: 'application/json',
+                    },
+                  })
+                : await fetch('https://www.tikwm.com/api/', {
+                    method: 'POST',
+                    signal: AbortSignal.timeout(7000),
+                    headers: {
+                      'User-Agent':
+                        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
+                      'Content-Type': 'application/x-www-form-urlencoded',
+                      Accept: 'application/json',
+                    },
+                    body: `url=${encodeURIComponent(canonicalTiktokUrl)}&hd=1`,
+                  });
 
-              if (apiRes.ok) {
-                const json: any = await apiRes.json();
-                if (json && json.code === -1) {
-                  await new Promise((r) => setTimeout(r, 550));
-                  continue;
+            if (apiRes.ok) {
+              const json: any = await apiRes.json();
+              if (json && json.code === -1) {
+                await new Promise((r) => setTimeout(r, 320));
+                continue;
+              }
+              if (json && json.code === 0 && json.data) {
+                const data = json.data;
+                const videoId = data.id || idMatch?.[1] || `tiktok_${Date.now()}`;
+                const title =
+                  data.title || `TikTok video by ${data.author?.nickname || 'Creator'}`;
+                const duration = Number(data.duration) || 0;
+                const qualities: QualityOption[] = [];
+
+                const isPhotoPost = Array.isArray(data.images) && data.images.length > 0;
+                const rawPlayUrl = data.play ? resolveTikWmUrl(data.play) : '';
+                const playUrl = rawPlayUrl && !rawPlayUrl.includes('.mp3') ? rawPlayUrl : '';
+                const hdUrl = data.hdplay ? resolveTikWmUrl(data.hdplay) : '';
+
+                if (hdUrl && hdUrl !== playUrl) {
+                  qualities.push({
+                    id: '1080p',
+                    label: '1080p Full HD (No Watermark)',
+                    resolution: '1080p',
+                    format: 'mp4',
+                    url: hdUrl,
+                    isNative: true,
+                    fileSizeBytes: data.hd_size,
+                    fileSizeFormatted: formatBytes(data.hd_size),
+                    hasAudio: true,
+                  });
                 }
-                if (json && json.code === 0 && json.data) {
-                  const data = json.data;
-                  const videoId = data.id || idMatch?.[1] || `tiktok_${Date.now()}`;
-                  const title =
-                    data.title || `TikTok video by ${data.author?.nickname || 'Creator'}`;
-                  const duration = Number(data.duration) || 0;
-                  const qualities: QualityOption[] = [];
 
-                  const isPhotoPost = Array.isArray(data.images) && data.images.length > 0;
-                  const rawPlayUrl = data.play ? resolveTikWmUrl(data.play) : '';
-                  const playUrl = rawPlayUrl && !rawPlayUrl.includes('.mp3') ? rawPlayUrl : '';
-                  const hdUrl = data.hdplay ? resolveTikWmUrl(data.hdplay) : '';
+                if (playUrl) {
+                  qualities.push({
+                    id: hdUrl && hdUrl !== playUrl ? '720p' : 'original_mp4',
+                    label: 'HD MP4 (No Watermark)',
+                    resolution: hdUrl && hdUrl !== playUrl ? '720p' : 'original',
+                    format: 'mp4',
+                    url: playUrl,
+                    isNative: !hdUrl || hdUrl === playUrl,
+                    fileSizeBytes: data.size,
+                    fileSizeFormatted: formatBytes(data.size),
+                    hasAudio: true,
+                  });
+                }
 
-                  if (hdUrl && hdUrl !== playUrl) {
-                    qualities.push({
-                      id: '1080p',
-                      label: '1080p Full HD (No Watermark)',
-                      resolution: '1080p',
-                      format: 'mp4',
-                      url: hdUrl,
-                      isNative: true,
-                      fileSizeBytes: data.hd_size,
-                      fileSizeFormatted: formatBytes(data.hd_size),
-                      hasAudio: true,
-                    });
-                  }
+                const musicRaw = data.music || data.music_info?.play || (rawPlayUrl.includes('.mp3') ? rawPlayUrl : '');
+                const musicResolved = musicRaw ? resolveTikWmUrl(musicRaw) : undefined;
+                const primaryAudioSrc = musicResolved || playUrl || hdUrl || '';
+                if (primaryAudioSrc) {
+                  qualities.push({
+                    id: 'audio',
+                    label: `MP3 Audio · ${data.music_info?.title || 'Original Sound'}`,
+                    resolution: 'audio',
+                    format: 'mp3',
+                    bitrateKbps: 320,
+                    codec: 'MP3 320k',
+                    url: primaryAudioSrc,
+                    audioUrl: playUrl && playUrl !== primaryAudioSrc ? playUrl : undefined,
+                    isNative: true,
+                    hasAudio: true,
+                  });
+                }
 
-                  if (playUrl) {
-                    qualities.push({
-                      id: hdUrl && hdUrl !== playUrl ? '720p' : 'original_mp4',
-                      label: 'HD MP4 (No Watermark)',
-                      resolution: hdUrl && hdUrl !== playUrl ? '720p' : 'original',
-                      format: 'mp4',
-                      url: playUrl,
-                      isNative: !hdUrl || hdUrl === playUrl,
-                      fileSizeBytes: data.size,
-                      fileSizeFormatted: formatBytes(data.size),
-                      hasAudio: true,
-                    });
-                  }
+                if (qualities.length > 0) {
+                  const coverRaw = data.cover || data.origin_cover || data.images?.[0] || '';
+                  const isAudioOnlyPost = isPhotoPost && !playUrl && !hdUrl;
+                  const metadata: MediaMetadata = {
+                    id: videoId,
+                    originalUrl: url,
+                    platform: 'tiktok',
+                    title,
+                    description: data.title || '',
+                    author: {
+                      name: data.author?.nickname || 'TikTok User',
+                      username: data.author?.unique_id || 'tiktok_user',
+                      avatarUrl: data.author?.avatar ? resolveTikWmUrl(data.author.avatar) : undefined,
+                      profileUrl: data.author?.unique_id
+                        ? `https://www.tiktok.com/@${data.author.unique_id}`
+                        : canonicalTiktokUrl,
+                    },
+                    thumbnailUrl: coverRaw ? resolveTikWmUrl(coverRaw) : '',
+                    durationSeconds: duration,
+                    durationFormatted: formatDuration(duration),
+                    qualities,
+                    extractedAt: new Date().toISOString(),
+                    sourceType: isAudioOnlyPost ? 'audio' : isPhotoPost ? 'clip' : 'video',
+                  };
 
-                  const musicRaw = data.music || data.music_info?.play || (rawPlayUrl.includes('.mp3') ? rawPlayUrl : '');
-                  const musicResolved = musicRaw ? resolveTikWmUrl(musicRaw) : undefined;
-                  const primaryAudioSrc = musicResolved || playUrl || hdUrl || '';
-                  if (primaryAudioSrc) {
-                    qualities.push({
-                      id: 'audio',
-                      label: `MP3 Audio · ${data.music_info?.title || 'Original Sound'}`,
-                      resolution: 'audio',
-                      format: 'mp3',
-                      bitrateKbps: 320,
-                      codec: 'MP3 320k',
-                      url: primaryAudioSrc,
-                      audioUrl: playUrl && playUrl !== primaryAudioSrc ? playUrl : undefined,
-                      isNative: true,
-                      hasAudio: true,
-                    });
-                  }
-
-                  if (qualities.length > 0) {
-                    const coverRaw = data.cover || data.origin_cover || data.images?.[0] || '';
-                    const isAudioOnlyPost = isPhotoPost && !playUrl && !hdUrl;
-                    const metadata: MediaMetadata = {
-                      id: videoId,
-                      originalUrl: url,
-                      platform: 'tiktok',
-                      title,
-                      description: data.title || '',
-                      author: {
-                        name: data.author?.nickname || 'TikTok User',
-                        username: data.author?.unique_id || 'tiktok_user',
-                        avatarUrl: data.author?.avatar ? resolveTikWmUrl(data.author.avatar) : undefined,
-                        profileUrl: data.author?.unique_id
-                          ? `https://www.tiktok.com/@${data.author.unique_id}`
-                          : canonicalTiktokUrl,
-                      },
-                      thumbnailUrl: coverRaw ? resolveTikWmUrl(coverRaw) : '',
-                      durationSeconds: duration,
-                      durationFormatted: formatDuration(duration),
-                      qualities,
-                      extractedAt: new Date().toISOString(),
-                      sourceType: isAudioOnlyPost ? 'audio' : isPhotoPost ? 'clip' : 'video',
-                    };
-
-                    return { success: true, data: metadata };
-                  }
+                  return { success: true, data: metadata };
                 }
               }
-            } catch {
-              // Handled TikWM retry/fallback cleanly
+            } else {
+              await apiRes.body?.cancel().catch(() => {});
             }
+          } catch {
+            // Handled TikWM retry/fallback cleanly
           }
         }
         throw new Error('TikWM unavailable');
       };
 
       const extractViaSssTik = async (): Promise<AdapterResult> => {
-        let html = '';
-        let lastErr: any = null;
-        for (let attempt = 0; attempt < 2; attempt++) {
-          try {
-            if (attempt > 0) {
-              await new Promise((r) => setTimeout(r, 1100));
-            }
-            await scheduleSssTikSlot();
-            const ssstikRes = await fetch('https://ssstik.io/abc?url=dl', {
-              method: 'POST',
-              signal: AbortSignal.timeout(9500),
-              headers: {
-                'User-Agent':
-                  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
-                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-                'hx-request': 'true',
-                'hx-target': 'target',
-                'hx-current-url': 'https://ssstik.io/en',
-              },
-              body: `id=${encodeURIComponent(canonicalTiktokUrl)}&locale=en&tt=0`,
-            });
+        await scheduleSssTikSlot();
+        const ssstikRes = await fetch('https://ssstik.io/abc?url=dl', {
+          method: 'POST',
+          signal: AbortSignal.timeout(5000),
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
+            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+            'hx-request': 'true',
+            'hx-target': 'target',
+            'hx-current-url': 'https://ssstik.io/en',
+          },
+          body: `id=${encodeURIComponent(canonicalTiktokUrl)}&locale=en&tt=0`,
+        });
 
-            if (!ssstikRes.ok) {
-              await ssstikRes.body?.cancel().catch(() => {});
-              lastErr = new Error(`SSSTik HTTP ${ssstikRes.status}`);
-              continue;
-            }
-            const bodyText = await ssstikRes.text();
-            if (bodyText && (bodyText.includes('tikcdn.io') || bodyText.includes('download_link') || bodyText.includes('data-directurl'))) {
-              html = bodyText;
-              lastErr = null;
-              break;
-            }
-            lastErr = new Error('SSSTik challenge or empty response');
-          } catch (err) {
-            lastErr = err;
-          }
+        if (!ssstikRes.ok) {
+          await ssstikRes.body?.cancel().catch(() => {});
+          throw new Error(`SSSTik HTTP ${ssstikRes.status}`);
         }
-        if (!html) {
-          throw lastErr || new Error('SSSTik unavailable');
+        const html = await ssstikRes.text();
+        if (!html || (!html.includes('tikcdn.io') && !html.includes('download_link') && !html.includes('data-directurl'))) {
+          throw new Error('SSSTik challenge or empty response');
         }
 
         const authorMatch =
@@ -384,30 +366,19 @@ export class TikTokAdapter implements PlatformAdapter {
         };
       };
 
-      // Method A+B: Race SSSTik (~670ms) and TikWM concurrently — fastest valid result wins immediately
+      // Method A+B: Race SSSTik and TikWM concurrently — fastest valid result wins immediately
       try {
         const fastWinner = await Promise.any([extractViaSssTik(), extractViaTikWm()]);
         if (fastWinner.success && fastWinner.data) {
           return fastWinner;
         }
       } catch {
-        // Both primary fast extractors failed; fall through to yt-dlp and hydration
+        // Both primary fast extractors failed; race yt-dlp + direct HTML hydration concurrently
       }
 
-      // Method C: yt-dlp Core Engine
-      try {
-        const ytdlpResult = await extractWithYtDlp(canonicalTiktokUrl, 'tiktok', activeCookies);
-        if (ytdlpResult.success && ytdlpResult.data) {
-          return ytdlpResult;
-        }
-      } catch {
-        // Handled yt-dlp fallback cleanly
-      }
-
-      // Method D: Direct TikTok HTML Hydration Data Fallback (__UNIVERSAL_DATA_FOR_REHYDRATION__)
-      try {
+      const extractViaRehydration = async (): Promise<AdapterResult> => {
         const { response: pageRes } = await safeFetch(canonicalTiktokUrl, {
-          signal: AbortSignal.timeout(7000),
+          signal: AbortSignal.timeout(5500),
           headers: {
             'User-Agent':
               'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
@@ -415,97 +386,108 @@ export class TikTokAdapter implements PlatformAdapter {
             Cookie: activeCookies,
           },
         });
-        if (pageRes.ok) {
-          const html = await pageRes.text();
-          const rehydrationMatch = html.match(
-            /<script[^>]*id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/
-          );
-          if (rehydrationMatch?.[1]) {
-            const parsedJson = JSON.parse(rehydrationMatch[1]);
-            const itemStruct =
-              parsedJson?.__DEFAULT_SCOPE__?.['webapp.video-detail']?.itemInfo?.itemStruct;
-            const bitrates: any[] = itemStruct?.video?.bitrateInfo || [];
-            const hdEntry = bitrates.find((b) => (b?.PlayAddr?.Height || 0) >= 1080 || String(b?.GearName || '').includes('1080'));
-            const medEntry = bitrates.find((b) => (b?.PlayAddr?.Height || 0) >= 720);
-
-            const playAddr = sanitizeHttpUrl(
-              itemStruct?.video?.playAddr ||
-                itemStruct?.video?.downloadAddr ||
-                bitrates[0]?.PlayAddr?.UrlList?.[0]
-            );
-
-            const hdAddr = sanitizeHttpUrl(
-              hdEntry?.PlayAddr?.UrlList?.[0] || medEntry?.PlayAddr?.UrlList?.[0] || playAddr
-            );
-
-            if (playAddr && hdAddr) {
-              const duration = Number(itemStruct?.video?.duration) || 0;
-              const medUrl = sanitizeHttpUrl(medEntry?.PlayAddr?.UrlList?.[0]);
-              const musicPlay = sanitizeHttpUrl(itemStruct?.music?.playUrl);
-              return {
-                success: true,
-                data: {
-                  id: itemStruct.id || idMatch?.[1] || `tiktok_${Date.now()}`,
-                  originalUrl: url,
-                  platform: 'tiktok',
-                  title: itemStruct.desc || 'TikTok Video',
-                  description: itemStruct.desc || '',
-                  author: {
-                    name: itemStruct.author?.nickname || 'TikTok Creator',
-                    username: itemStruct.author?.uniqueId || 'tiktok_user',
-                    avatarUrl: sanitizeHttpUrl(itemStruct.author?.avatarLarger || itemStruct.author?.avatarMedium) || undefined,
-                    profileUrl: itemStruct.author?.uniqueId
-                      ? `https://www.tiktok.com/@${itemStruct.author.uniqueId}`
-                      : canonicalTiktokUrl,
-                  },
-                  thumbnailUrl: sanitizeHttpUrl(itemStruct.video?.cover || itemStruct.video?.originCover),
-                  durationSeconds: duration,
-                  durationFormatted: formatDuration(duration),
-                  qualities: [
-                    {
-                      id: 'original_mp4',
-                      label: 'Original MP4 Stream',
-                      resolution: 'original',
-                      format: 'mp4',
-                      url: hdAddr,
-                      isNative: true,
-                      hasAudio: true,
-                    },
-                    ...(medUrl && medUrl !== hdAddr
-                      ? [
-                          {
-                            id: '720p',
-                            label: '720p HD Stream',
-                            resolution: '720p',
-                            format: 'mp4' as const,
-                            url: medUrl,
-                            isNative: true,
-                            hasAudio: true,
-                          },
-                        ]
-                      : []),
-                    {
-                      id: 'audio',
-                      label: 'MP3 Audio (320 kbps)',
-                      resolution: 'audio',
-                      format: 'mp3',
-                      bitrateKbps: 320,
-                      codec: 'MP3 320k',
-                      url: musicPlay || playAddr,
-                      audioUrl: musicPlay && playAddr !== musicPlay ? playAddr : undefined,
-                      isNative: true,
-                      hasAudio: true,
-                    },
-                  ],
-                  extractedAt: new Date().toISOString(),
-                  sourceType: 'video',
-                },
-              };
-            }
-          }
+        if (!pageRes.ok) {
+          await pageRes.body?.cancel().catch(() => {});
+          throw new Error(`TikTok HTTP ${pageRes.status}`);
         }
+        const html = await pageRes.text();
+        const rehydrationMatch = html.match(
+          /<script[^>]*id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/
+        );
+        if (!rehydrationMatch?.[1]) throw new Error('No TikTok rehydration JSON');
+        const parsedJson = JSON.parse(rehydrationMatch[1]);
+        const itemStruct =
+          parsedJson?.__DEFAULT_SCOPE__?.['webapp.video-detail']?.itemInfo?.itemStruct;
+        const bitrates: any[] = itemStruct?.video?.bitrateInfo || [];
+        const hdEntry = bitrates.find((b) => (b?.PlayAddr?.Height || 0) >= 1080 || String(b?.GearName || '').includes('1080'));
+        const medEntry = bitrates.find((b) => (b?.PlayAddr?.Height || 0) >= 720);
+
+        const playAddr = sanitizeHttpUrl(
+          itemStruct?.video?.playAddr ||
+            itemStruct?.video?.downloadAddr ||
+            bitrates[0]?.PlayAddr?.UrlList?.[0]
+        );
+        const hdAddr = sanitizeHttpUrl(
+          hdEntry?.PlayAddr?.UrlList?.[0] || medEntry?.PlayAddr?.UrlList?.[0] || playAddr
+        );
+
+        if (!playAddr || !hdAddr) throw new Error('Rehydration missing video URL');
+
+        const duration = Number(itemStruct?.video?.duration) || 0;
+        const medUrl = sanitizeHttpUrl(medEntry?.PlayAddr?.UrlList?.[0]);
+        const musicPlay = sanitizeHttpUrl(itemStruct?.music?.playUrl);
+        return {
+          success: true,
+          data: {
+            id: itemStruct.id || idMatch?.[1] || `tiktok_${Date.now()}`,
+            originalUrl: url,
+            platform: 'tiktok',
+            title: itemStruct.desc || 'TikTok Video',
+            description: itemStruct.desc || '',
+            author: {
+              name: itemStruct.author?.nickname || 'TikTok Creator',
+              username: itemStruct.author?.uniqueId || 'tiktok_user',
+              avatarUrl: sanitizeHttpUrl(itemStruct.author?.avatarLarger || itemStruct.author?.avatarMedium) || undefined,
+              profileUrl: itemStruct.author?.uniqueId
+                ? `https://www.tiktok.com/@${itemStruct.author.uniqueId}`
+                : canonicalTiktokUrl,
+            },
+            thumbnailUrl: sanitizeHttpUrl(itemStruct.video?.cover || itemStruct.video?.originCover),
+            durationSeconds: duration,
+            durationFormatted: formatDuration(duration),
+            qualities: [
+              {
+                id: 'original_mp4',
+                label: 'Original MP4 Stream',
+                resolution: 'original',
+                format: 'mp4',
+                url: hdAddr,
+                isNative: true,
+                hasAudio: true,
+              },
+              ...(medUrl && medUrl !== hdAddr
+                ? [
+                    {
+                      id: '720p',
+                      label: '720p HD Stream',
+                      resolution: '720p',
+                      format: 'mp4' as const,
+                      url: medUrl,
+                      isNative: true,
+                      hasAudio: true,
+                    },
+                  ]
+                : []),
+              {
+                id: 'audio',
+                label: 'MP3 Audio (320 kbps)',
+                resolution: 'audio',
+                format: 'mp3',
+                bitrateKbps: 320,
+                codec: 'MP3 320k',
+                url: musicPlay || playAddr,
+                audioUrl: musicPlay && playAddr !== musicPlay ? playAddr : undefined,
+                isNative: true,
+                hasAudio: true,
+              },
+            ],
+            extractedAt: new Date().toISOString(),
+            sourceType: 'video',
+          },
+        };
+      };
+
+      try {
+        return await Promise.any([
+          (async () => {
+            const ytdlpResult = await extractWithYtDlp(canonicalTiktokUrl, 'tiktok', activeCookies);
+            if (ytdlpResult.success && ytdlpResult.data) return ytdlpResult;
+            throw new Error(ytdlpResult.error || 'yt-dlp failed');
+          })(),
+          extractViaRehydration(),
+        ]);
       } catch {
-        // Handled hydration fallback cleanly
+        // Fall through cleanly
       }
 
       return {

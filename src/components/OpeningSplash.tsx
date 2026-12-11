@@ -366,7 +366,7 @@ export function OpeningSplash({ isOpen, onComplete }: OpeningSplashProps) {
               transition={{ duration: 0.4, delay: 0.96 }}
               className="relative mt-2 text-xs sm:text-sm text-white/90 drop-shadow-[0_1px_8px_rgba(0,0,0,0.85)]"
             >
-              Original-quality MP4, MP3 &amp; M4A stream extractor
+              Original-quality MP4 &amp; MP3 stream extractor
             </motion.p>
 
             {/* Hairline Rule + Blue & White Signature Credit */}

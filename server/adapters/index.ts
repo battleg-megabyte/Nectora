@@ -6,7 +6,12 @@ import { TwitterAdapter } from './twitter.js';
 import { RedditAdapter } from './reddit.js';
 import { DirectMediaAdapter } from './direct.js';
 import { GenericMediaAdapter } from './generic.js';
-import { probeMediaStream } from './probe.js';
+import {
+  normalizeResolutionFromDimensions,
+  parseDimensionsFromUrl,
+  probeMediaStream,
+  verifyDownloadableStream,
+} from './probe.js';
 import { AdapterResult, MediaMetadata, PlatformType, QualityOption } from '../types.js';
 
 const TRACKING_PARAMS = new Set([
@@ -57,58 +62,88 @@ function formatQualityLabel(res: string, width?: number, height?: number, fallba
   return fallbackLabel || 'Original MP4';
 }
 
-async function enrichRealQualities(meta: MediaMetadata): Promise<MediaMetadata> {
+async function enrichRealQualities(meta: MediaMetadata): Promise<MediaMetadata | null> {
   const existing = Array.isArray(meta.qualities) ? meta.qualities : [];
-  if (existing.length === 0) return meta;
+  if (existing.length === 0) return null;
 
-  const rawVideos = existing.filter((q) => q.format !== 'mp3' && q.format !== 'm4a');
-  const rawAudios = existing.filter((q) => q.format === 'mp3' || q.format === 'm4a');
+  const rawVideos = existing.filter((q) => q.format !== 'mp3');
+  const rawAudios = existing.filter((q) => q.format === 'mp3');
 
-  // Deduplicate identical video stream URLs so we never list the same file twice under fake resolutions
+  // Deduplicate identical video stream URLs so we never list the same file twice
   const seenVideoUrls = new Set<string>();
   const uniqueVideos: QualityOption[] = [];
   for (const v of rawVideos) {
     if (!v.url || seenVideoUrls.has(v.url)) continue;
     seenVideoUrls.add(v.url);
     uniqueVideos.push(v);
+    if (uniqueVideos.length >= 6) break;
   }
 
-  // Probe only streams missing real dimensions or audio verification to keep extraction fast & deterministic
+  // Collect all unique stream URLs (video, muxed audioUrl, and distinct raw audio) for parallel reachability check
+  const urlsToVerify = new Set<string>();
+  for (const v of uniqueVideos) {
+    urlsToVerify.add(v.url);
+    if (v.audioUrl) urlsToVerify.add(v.audioUrl);
+  }
+  for (const a of rawAudios) {
+    if (a.url) urlsToVerify.add(a.url);
+    if (a.audioUrl) urlsToVerify.add(a.audioUrl);
+  }
+
+  // Probe top stream(s) when missing dimensions/codec OR when we need to confirm audio presence on MP4
   const needsProbe = uniqueVideos
-    .slice(0, 4)
     .filter((v) => {
       const isHls = v.url.toLowerCase().includes('.m3u8');
-      const hasKnownDims = Boolean(v.width && v.height && v.resolution && v.resolution !== 'original');
-      if (isHls && hasKnownDims) return false;
+      if (isHls) return false;
       const missingDims = !v.width || !v.height || !v.resolution || v.resolution === 'original';
       const missingCodec = !v.codec;
-      return missingDims || (missingCodec && !hasKnownDims);
+      const needsAudioCheck = !v.audioUrl && v.hasAudio !== false;
+      return missingDims || missingCodec || needsAudioCheck;
     })
-    .slice(0, 2);
+    .slice(0, 1);
 
+  const reachMap = new Map<string, Awaited<ReturnType<typeof verifyDownloadableStream>>>();
   const probeMap = new Map<string, Awaited<ReturnType<typeof probeMediaStream>>>();
-  if (needsProbe.length > 0) {
-    const results = await Promise.all(needsProbe.map((v) => probeMediaStream(v.url, meta.platform)));
-    needsProbe.forEach((v, idx) => {
-      probeMap.set(v.url, results[idx]);
-    });
-  }
+
+  const urlList = Array.from(urlsToVerify);
+  const [reachResults, probeResults] = await Promise.all([
+    Promise.all(urlList.map((u) => verifyDownloadableStream(u, meta.platform))),
+    Promise.all(needsProbe.map((v) => probeMediaStream(v.url, meta.platform))),
+  ]);
+
+  urlList.forEach((u, idx) => reachMap.set(u, reachResults[idx]));
+  needsProbe.forEach((v, idx) => probeMap.set(v.url, probeResults[idx]));
+
+  const anyProbedSilentVideo = uniqueVideos.some((u) => {
+    const p = probeMap.get(u.url);
+    return Boolean(p?.probed && p.hasVideo && !p.hasAudio);
+  });
 
   let detectedDuration = meta.durationSeconds || 0;
   const enrichedVideos: QualityOption[] = [];
   const audioCapableVideoUrls: Array<{ url: string; resHeight: number }> = [];
+  const verifiedIsolatedAudios: QualityOption[] = [];
 
   for (let i = 0; i < uniqueVideos.length; i++) {
     const v = uniqueVideos[i];
-    const probe = probeMap.get(v.url);
+    const reach = reachMap.get(v.url);
+    if (!reach || !reach.ok) {
+      // Strictly exclude any video URL that fails reachability / returns HTML / 403 / 404 / 0 bytes
+      continue;
+    }
 
+    const probe = probeMap.get(v.url);
     if (probe?.probed && probe.durationSeconds && !detectedDuration) {
       detectedDuration = probe.durationSeconds;
     }
 
-    // If ffprobe confirmed this stream is audio-only with no video tracks, treat it as audio source rather than fake video
+    if (probe?.probed && !probe.hasVideo && !probe.hasAudio) {
+      continue;
+    }
+
+    // If ffprobe confirmed this stream is audio-only with no video tracks, route to verified audio instead of fake video
     if (probe?.probed && !probe.hasVideo && probe.hasAudio) {
-      rawAudios.unshift({
+      verifiedIsolatedAudios.push({
         id: 'audio',
         label: 'Original Audio (MP3)',
         resolution: 'audio',
@@ -116,47 +151,89 @@ async function enrichRealQualities(meta: MediaMetadata): Promise<MediaMetadata> 
         bitrateKbps: 320,
         url: v.url,
         isNative: true,
-        fileSizeBytes: probe.fileSizeBytes || v.fileSizeBytes,
-        fileSizeFormatted: formatBytes(probe.fileSizeBytes || v.fileSizeBytes),
+        fileSizeBytes: probe.fileSizeBytes || reach.fileSizeBytes || v.fileSizeBytes,
+        fileSizeFormatted: formatBytes(probe.fileSizeBytes || reach.fileSizeBytes || v.fileSizeBytes),
         hasAudio: true,
       });
       continue;
     }
 
-    const width = probe?.width || v.width;
-    const height = probe?.height || v.height;
+    // Verify optional separate audioUrl track
+    let validAudioUrl = v.audioUrl;
+    if (validAudioUrl) {
+      const audReach = reachMap.get(validAudioUrl);
+      if (!audReach || !audReach.ok) {
+        validAudioUrl = undefined;
+      }
+    }
+
+    const urlDims = parseDimensionsFromUrl(v.url);
+    const width = probe?.width || v.width || urlDims.width;
+    const height = probe?.height || v.height || urlDims.height;
     const realResolution =
       probe?.resolution ||
       (v.resolution && v.resolution.toLowerCase() !== 'original' ? v.resolution : undefined) ||
+      normalizeResolutionFromDimensions(width, height) ||
       'original';
 
-    const bytes = probe?.fileSizeBytes || v.fileSizeBytes;
+    const bytes = probe?.fileSizeBytes || (!reach.isHls ? reach.fileSizeBytes : undefined) || v.fileSizeBytes;
     const hasAudio =
-      Boolean(v.audioUrl) ||
-      (probe?.probed ? probe.hasAudio : v.hasAudio !== false);
+      Boolean(validAudioUrl) ||
+      (probe?.probed
+        ? probe.hasAudio
+        : v.hasAudio === false
+          ? false
+          : anyProbedSilentVideo && rawAudios.length === 0
+            ? false
+            : true);
 
     if (hasAudio) {
       audioCapableVideoUrls.push({
-        url: v.audioUrl || v.url,
+        url: validAudioUrl || v.url,
         resHeight: parseResHeight(realResolution, probe?.shortEdge || height),
       });
     }
 
     const label = formatQualityLabel(realResolution, width, height, v.label);
+    const needsMp4Convert = /\.(webm|mov|mkv|avi|flv|ogv)(?:\?|$)/i.test(v.url);
 
     enrichedVideos.push({
       ...v,
+      audioUrl: validAudioUrl,
       id: `${realResolution}_${i}`,
       resolution: realResolution,
       label,
+      format: 'mp4',
       width,
       height,
-      isNative: true,
+      isNative: !needsMp4Convert,
       targetHeight: undefined,
-      codec: probe?.vcodec || v.codec || (v.format === 'webm' ? 'VP9' : 'H.264'),
+      codec: probe?.vcodec || v.codec || 'H.264',
       fileSizeBytes: bytes,
       fileSizeFormatted: bytes ? formatBytes(bytes) : v.fileSizeFormatted,
       hasAudio,
+    });
+  }
+
+  // Verify raw explicit audio entries (e.g. TikTok music .mp3 or direct .mp3/.m4a)
+  for (const a of rawAudios) {
+    if (!a.url) continue;
+    const reach = reachMap.get(a.url);
+    if (!reach || !reach.ok) continue;
+
+    // Only accept as isolated audio if it wasn't simply an unverified clone of a silent video
+    const matchingVideo = uniqueVideos.find((v) => v.url === a.url);
+    const matchingProbe = probeMap.get(a.url);
+    if (
+      matchingVideo &&
+      (matchingVideo.hasAudio === false || (matchingProbe?.probed && !matchingProbe.hasAudio))
+    ) {
+      continue;
+    }
+    verifiedIsolatedAudios.push({
+      ...a,
+      fileSizeBytes: reach.fileSizeBytes || a.fileSizeBytes,
+      fileSizeFormatted: reach.fileSizeBytes ? formatBytes(reach.fileSizeBytes) : a.fileSizeFormatted,
     });
   }
 
@@ -167,7 +244,7 @@ async function enrichRealQualities(meta: MediaMetadata): Promise<MediaMetadata> 
     return hb - ha;
   });
 
-  // Deduplicate identical resolution labels if two distinct URLs mapped to the same tier, keeping highest bitrate / first
+  // Deduplicate identical resolution labels if two distinct URLs mapped to the same tier
   const seenResLabels = new Set<string>();
   const finalVideos = enrichedVideos.filter((v) => {
     const key = `${v.format}:${v.resolution.toLowerCase()}`;
@@ -178,67 +255,119 @@ async function enrichRealQualities(meta: MediaMetadata): Promise<MediaMetadata> 
     return true;
   });
 
-  // Build ONE clean verified MP3 option ONLY if the media actually has an audio track (or is already audio)
-  const finalAudios: QualityOption[] = [];
-  const primaryRawAudio = rawAudios[0];
+  // Never return an audio-only fallback if this extraction promised video streams and ALL of them failed verification
+  if (rawVideos.length > 0 && finalVideos.length === 0 && meta.sourceType !== 'audio') {
+    const anyIsolatedFromProbe = verifiedIsolatedAudios.length > 0 && enrichedVideos.length === 0 && uniqueVideos.some((u) => probeMap.get(u.url)?.probed && !probeMap.get(u.url)?.hasVideo);
+    if (!anyIsolatedFromProbe) {
+      return null;
+    }
+  }
 
-  // Pick fastest verified audio-bearing URL: prefer explicit separate audioUrl, then smallest audio-capable video stream (fastest to extract!), then native audio URL
+  // Build verified multi-bitrate MP3 (320k/192k/128k) options ONLY if verified audio exists
+  const finalAudios: QualityOption[] = [];
+  const primaryVerifiedAudio = verifiedIsolatedAudios[0];
   const smallestAudioVideo = [...audioCapableVideoUrls].sort((a, b) => a.resHeight - b.resHeight)[0];
+
+  const looksLikeIsolatedAudio = (u?: string) => {
+    if (!u) return false;
+    const low = u.toLowerCase();
+    return (
+      low.includes('/dash_audio') ||
+      low.includes('mime_type=audio') ||
+      low.includes('type=audio') ||
+      /\.(mp3|m4a|aac|opus|ogg|wav|flac)(?:\?|$)/i.test(low) ||
+      (low.includes('.m3u8') && smallestAudioVideo?.url !== u)
+    );
+  };
 
   let chosenAudioUrl = '';
   let backupAudioUrl: string | undefined;
 
-  if (finalVideos.length === 0 && primaryRawAudio?.url) {
-    // Source itself is an audio file (.mp3, .m4a, .wav, etc.)
-    chosenAudioUrl = primaryRawAudio.url;
+  if (finalVideos.length === 0 && primaryVerifiedAudio?.url) {
+    chosenAudioUrl = primaryVerifiedAudio.url;
   } else if (audioCapableVideoUrls.length > 0) {
     const progressiveVideoUrl = finalVideos.find((v) => !v.audioUrl && v.hasAudio)?.url;
     const explicitAudioTrack = finalVideos.find((v) => v.audioUrl)?.audioUrl;
-    chosenAudioUrl = explicitAudioTrack || smallestAudioVideo?.url || primaryRawAudio?.url || '';
-    const candidateBackup =
-      progressiveVideoUrl && progressiveVideoUrl !== chosenAudioUrl
-        ? progressiveVideoUrl
-        : primaryRawAudio?.url && primaryRawAudio.url !== chosenAudioUrl
-          ? primaryRawAudio.url
-          : finalVideos.find((v) => v.url !== chosenAudioUrl && v.hasAudio)?.url;
-    backupAudioUrl = candidateBackup;
-  } else if (primaryRawAudio?.url && meta.sourceType === 'audio') {
-    chosenAudioUrl = primaryRawAudio.url;
+    const verifiedMusicUrl = verifiedIsolatedAudios.find((a) => looksLikeIsolatedAudio(a.url))?.url;
+
+    chosenAudioUrl =
+      explicitAudioTrack ||
+      verifiedMusicUrl ||
+      smallestAudioVideo?.url ||
+      primaryVerifiedAudio?.url ||
+      '';
+
+    const backupCandidates = [
+      progressiveVideoUrl,
+      primaryVerifiedAudio?.url,
+      finalVideos.find((v) => v.hasAudio)?.url,
+    ].filter((u): u is string => Boolean(u && u !== chosenAudioUrl && reachMap.get(u)?.ok));
+    backupAudioUrl = backupCandidates[0];
+  } else if (primaryVerifiedAudio?.url && looksLikeIsolatedAudio(primaryVerifiedAudio.url)) {
+    chosenAudioUrl = primaryVerifiedAudio.url;
   }
 
   if (chosenAudioUrl) {
-    const estMp3Bytes =
-      finalVideos.length === 0 && primaryRawAudio?.fileSizeBytes
-        ? primaryRawAudio.fileSizeBytes
-        : detectedDuration > 0
-          ? Math.round((320 * 1000 * detectedDuration) / 8)
-          : undefined;
+    const estBytes = (kbps: number, fallbackNative?: boolean) => {
+      if (fallbackNative && finalVideos.length === 0 && primaryVerifiedAudio?.fileSizeBytes) {
+        return primaryVerifiedAudio.fileSizeBytes;
+      }
+      return detectedDuration > 0 ? Math.round((kbps * 1000 * detectedDuration) / 8) : undefined;
+    };
 
-    finalAudios.push({
-      id: 'audio',
-      label:
-        finalVideos.length === 0 && primaryRawAudio?.format === 'm4a'
-          ? 'Original Audio (M4A)'
-          : 'MP3 Audio (320 kbps)',
-      resolution: 'audio',
-      format: finalVideos.length === 0 && primaryRawAudio?.format === 'm4a' ? 'm4a' : 'mp3',
-      url: chosenAudioUrl,
-      audioUrl: backupAudioUrl,
-      isNative: true,
-      bitrateKbps: 320,
-      codec: finalVideos.length === 0 && primaryRawAudio?.format === 'm4a' ? 'AAC' : 'MP3 320k',
-      fileSizeBytes: estMp3Bytes,
-      fileSizeFormatted: estMp3Bytes ? formatBytes(estMp3Bytes) : undefined,
-      hasAudio: true,
-    });
+    const isNativeMp3Source =
+      finalVideos.length === 0 &&
+      (primaryVerifiedAudio?.url?.toLowerCase().includes('.mp3') || primaryVerifiedAudio?.isNative === true);
+
+    const audioSpecs: Array<{
+      id: string;
+      label: string;
+      bitrateKbps: number;
+      codec: string;
+      nativeSize?: boolean;
+    }> = [
+      {
+        id: 'mp3_320k',
+        label: isNativeMp3Source ? 'Original Audio · MP3 (320 kbps)' : 'MP3 Audio · Studio (320 kbps)',
+        bitrateKbps: 320,
+        codec: 'MP3 320k',
+        nativeSize: true,
+      },
+      { id: 'mp3_192k', label: 'MP3 Audio · Balanced (192 kbps)', bitrateKbps: 192, codec: 'MP3 192k' },
+      { id: 'mp3_128k', label: 'MP3 Audio · Compact (128 kbps)', bitrateKbps: 128, codec: 'MP3 128k' },
+    ];
+
+    for (const spec of audioSpecs) {
+      const b = estBytes(spec.bitrateKbps, spec.nativeSize);
+      finalAudios.push({
+        id: spec.id,
+        label: spec.label,
+        resolution: 'audio',
+        format: 'mp3',
+        url: chosenAudioUrl,
+        audioUrl: backupAudioUrl,
+        isNative: spec.bitrateKbps === 320 ? isNativeMp3Source : false,
+        bitrateKbps: spec.bitrateKbps,
+        codec: spec.codec,
+        fileSizeBytes: b,
+        fileSizeFormatted: b ? formatBytes(b) : undefined,
+        hasAudio: true,
+      });
+    }
+  }
+
+  const verifiedQualities = [...finalVideos, ...finalAudios];
+  if (verifiedQualities.length === 0) {
+    return null;
   }
 
   return {
     ...meta,
+    sourceType: finalVideos.length === 0 && finalAudios.length > 0 ? 'audio' : meta.sourceType,
     durationSeconds: detectedDuration || meta.durationSeconds,
     durationFormatted:
       meta.durationFormatted || (detectedDuration > 0 ? formatDuration(detectedDuration) : undefined),
-    qualities: [...finalVideos, ...finalAudios],
+    qualities: verifiedQualities,
   };
 }
 
@@ -360,10 +489,21 @@ export class AdapterManager {
       if (adapter.canHandle(trimmed)) {
         const res = await adapter.extract(trimmed, cookies);
         if (res.success && res.data) {
-          return {
-            success: true,
-            data: await enrichRealQualities(res.data),
-          };
+          const verified = await enrichRealQualities(res.data);
+          if (verified) {
+            return {
+              success: true,
+              data: verified,
+            };
+          }
+          if (!matchedAdapterError && adapter.platformName !== 'Direct Media') {
+            matchedAdapterError = {
+              success: false,
+              error: 'Extracted media links were unreachable or returned no downloadable video.',
+              statusCode: 404,
+            };
+          }
+          continue;
         }
         if (!matchedAdapterError && res.error && adapter.platformName !== 'Direct Media') {
           matchedAdapterError = res;

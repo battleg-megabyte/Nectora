@@ -9,8 +9,8 @@ export interface SeoNavItem {
 export const HOMEPAGE_SEO = {
   title: 'Download Public Videos & Audio | WuKong Vid',
   description:
-    'Download public videos and audio from TikTok, Instagram, Facebook, X, Reddit and Vimeo in MP4, MP3 or M4A. Fast extraction for creators, editors and AI agents.',
-  h1: 'Download Public Videos & Audio in MP4, MP3, and M4A',
+    'Download public videos and audio from TikTok, Instagram, Facebook, X, Reddit and Vimeo in MP4 or MP3. Fast extraction for creators, editors and AI agents.',
+  h1: 'Download Public Videos & Audio in MP4 and MP3',
   h2: 'Fast Media Extraction for Creators, Editors, Developers, and AI Agents',
   notice:
     'Download any public videos or audio streams freely at maximum speed. Users bear sole responsibility for downloaded media; WuKong Vid accepts no liability for external content or usage. YouTube URLs are not supported.',
@@ -23,7 +23,7 @@ export const SEO_NAV_ITEMS: SeoNavItem[] = [
     category: 'platform',
     title: 'TikTok Video Downloader in 1080p MP4 & MP3 | WuKong Vid',
     description:
-      'Use the WuKong Vid TikTok video downloader to save public TikTok clips in 1080p, 720p, 480p, or 360p MP4 and extract 320kbps MP3 or M4A audio.',
+      'Use the WuKong Vid TikTok video downloader to save public TikTok clips in 1080p, 720p, 480p, or 360p MP4 and extract 320kbps MP3 audio.',
   },
   {
     path: '/instagram-reel-downloader',
@@ -45,9 +45,9 @@ export const SEO_NAV_ITEMS: SeoNavItem[] = [
     path: '/mp3-audio-extractor',
     navLabel: 'MP3 Audio Extractor',
     category: 'platform',
-    title: 'MP3 & M4A Audio Extractor from Public Videos | WuKong Vid',
+    title: 'MP3 Audio Extractor from Public Videos | WuKong Vid',
     description:
-      'Convert public TikTok, Instagram, Facebook, X, Reddit, Vimeo, and HLS streams to 320kbps MP3 or 256kbps M4A audio.',
+      'Convert public TikTok, Instagram, Facebook, X, Reddit, Vimeo, and HLS streams to 320kbps, 192kbps, or 128kbps MP3 audio.',
   },
   {
     path: '/mcp',
@@ -71,7 +71,7 @@ export const SEO_NAV_ITEMS: SeoNavItem[] = [
     category: 'resource',
     title: 'Supported Social Platforms & Video Formats | WuKong Vid',
     description:
-      'Complete breakdown of public platforms supported by WuKong Vid including TikTok, Instagram, Facebook, X, Reddit, Vimeo, HLS .m3u8, MP4, MP3, and M4A.',
+      'Complete breakdown of public platforms supported by WuKong Vid including TikTok, Instagram, Facebook, X, Reddit, Vimeo, HLS .m3u8, MP4, and MP3.',
   },
   {
     path: '/how-it-works',
@@ -87,7 +87,7 @@ export const SEO_NAV_ITEMS: SeoNavItem[] = [
     category: 'resource',
     title: 'Creator Guides, Formats & Workflow Tips | WuKong Vid',
     description:
-      'Practical guides covering MP4 vs HLS streaming, MP3 vs M4A audio quality, batch video workflows, and MCP integration.',
+      'Practical guides covering MP4 vs HLS streaming, MP3 audio bitrate quality, batch video workflows, and MCP integration.',
   },
   {
     path: '/about',
